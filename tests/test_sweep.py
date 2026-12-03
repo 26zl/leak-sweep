@@ -20,6 +20,21 @@ class EmptyAnalyzer:
         return []
 
 
+def _git(repo, *args, **kwargs):
+    return subprocess.run(("git", "-C", repo, *args), check=True, capture_output=True, **kwargs)
+
+
+def _init_repo(repo, name="Test User"):
+    for args in (("init", "-q"), ("config", "user.email", "test@example.invalid"),
+                 ("config", "user.name", name)):
+        _git(repo, *args)
+
+
+def _commit_all(repo, message):
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "--no-gpg-sign", "-m", message)
+
+
 class SweepRegressionTests(unittest.TestCase):
     def test_fast_scan_also_runs_for_prose_with_presidio_enabled(self):
         with tempfile.TemporaryDirectory() as td:
@@ -396,6 +411,30 @@ class SweepRegressionTests(unittest.TestCase):
         )
 
         self.assertIn(f"⚠ {md_code(value)}", report)
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_history_checks_decode_utf8_and_survive_legacy_bytes(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_repo(repo, name="Kari Østby")
+            (repo / "a.txt").write_text("x\n", encoding="utf-8")
+            _commit_all(repo, "one")
+            tree = _git(repo, "rev-parse", "HEAD^{tree}", text=True).stdout.strip()
+            head = _git(repo, "rev-parse", "HEAD", text=True).stdout.strip()
+            # A Latin-1 author without an encoding header, as in history imported from old tools.
+            legacy = (f"tree {tree}\nparent {head}\n".encode()
+                      + b"author Ola \xd8stby <ola@example.invalid> 1700000000 +0000\n"
+                      + b"committer Ola \xd8stby <ola@example.invalid> 1700000000 +0000\n"
+                      + b"\nlegacy\n")
+            commit = _git(repo, "hash-object", "-t", "commit", "-w", "--stdin",
+                          input=legacy).stdout.decode().strip()
+            _git(repo, "update-ref", "HEAD", commit)
+            result = sweep.empty_result({"name": "fixture", "isPrivate": True})
+
+            sweep.scan_tree(repo, result, None, ["Østby"], None, use_gitleaks=False)
+
+            identities = [hit["identity"] for hit in result["identities"]]
+            self.assertIn("Kari Østby <test@example.invalid>", identities)
 
 
 if __name__ == "__main__":

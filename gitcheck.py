@@ -27,7 +27,9 @@ results: list[str] = []
 
 def run(*cmd, timeout=15):
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        # git and gh write UTF-8 whatever the locale; legacy config or history can hold other bytes.
+        p = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace",
+                           timeout=timeout)
         return p.returncode, (p.stdout or "").strip(), (p.stderr or "").strip()
     except subprocess.TimeoutExpired:
         return 1, "", "timeout"

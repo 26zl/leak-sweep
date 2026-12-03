@@ -113,8 +113,9 @@ GPS_FIELDS = ("GPSLatitude", "GPSLongitude", "GPSPosition")
 
 
 def run(cmd, cwd=None, check=True, timeout=300):
-    p = subprocess.run([str(c) for c in cmd], cwd=cwd, text=True, capture_output=True,
-                       timeout=timeout)
+    # git and gh write UTF-8 whatever the locale, and old commits can hold other bytes.
+    p = subprocess.run([str(c) for c in cmd], cwd=cwd, capture_output=True, timeout=timeout,
+                       encoding="utf-8", errors="replace")
     if check and p.returncode != 0:
         raise RuntimeError(
             f"command failed ({p.returncode}): {' '.join(str(c) for c in cmd)}\n"
@@ -807,7 +808,7 @@ def _gh_search(endpoint: str, q: str, item_jq: str, cap: int = 60):
     p = subprocess.run(
         ["gh", "api", "-X", "GET", endpoint, "-f", f"q={q}", "-f", "per_page=100",
          "--jq", f'"TOTAL " + (.total_count | tostring), (.items[]? | {item_jq})'],
-        capture_output=True, text=True)
+        capture_output=True, encoding="utf-8", errors="replace")
     if p.returncode != 0:
         return -1, []
     if not any(line.startswith("TOTAL ") for line in p.stdout.splitlines()):
