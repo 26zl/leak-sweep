@@ -372,10 +372,12 @@ def repo_storage_name(repo: dict) -> str:
 def fetch_pull_refs(d: Path) -> None:
     """Fetch PR head refs so commits that live only in refs/pull/*/head (e.g. a
     squash-merged PR whose branch was deleted) are scanned too. Repos without pull
-    requests match nothing; any failure is ignored so the main scan still runs."""
+    requests match nothing; any failure is ignored so the main scan still runs.
+    They are kept under refs/pull/ because a destination inside refs/remotes/origin/
+    would let --prune delete remote-tracking branches named pull/<name>."""
     subprocess.run(
         ["git", "-C", str(d), "fetch", "origin", "--quiet", "--prune",
-         "+refs/pull/*/head:refs/remotes/origin/pull/*"],
+         "+refs/pull/*/head:refs/pull/*/head"],
         capture_output=True,
     )
 

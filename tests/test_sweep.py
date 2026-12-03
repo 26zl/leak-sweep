@@ -448,6 +448,44 @@ class SweepRegressionTests(unittest.TestCase):
 
             self.assertEqual([hit["path"] for hit in hits], ["søknad-østby.txt"])
 
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_pull_request_refs_do_not_prune_branches_named_pull(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source, remote, work = root / "source", root / "remote.git", root / "work"
+            source.mkdir()
+            work.mkdir()
+            _init_repo(source)
+            _git(source, "branch", "-M", "main")
+            (source / "tracked.txt").write_text("one\n", encoding="utf-8")
+            _commit_all(source, "one")
+            _git(source, "checkout", "-q", "-b", "pull/fix-typo")
+            (source / "branch-only.txt").write_text("x\n", encoding="utf-8")
+            _commit_all(source, "branch")
+            _git(source, "checkout", "-q", "-b", "deleted-feature", "main")
+            (source / "pr-only.txt").write_text("x\n", encoding="utf-8")
+            _commit_all(source, "pull request")
+            _git(source, "checkout", "-q", "main")
+            subprocess.run(("git", "clone", "-q", "--bare", source, remote), check=True)
+            pr_head = _git(remote, "rev-parse", "deleted-feature", text=True).stdout.strip()
+            _git(remote, "update-ref", "refs/pull/7/head", pr_head)
+            _git(remote, "branch", "-q", "-D", "deleted-feature")
+            repo = {
+                "name": "project",
+                "nameWithOwner": "owner/project",
+                "defaultBranchRef": {"name": "main"},
+            }
+            clone = work / sweep.repo_storage_name(repo)
+            subprocess.run(("git", "clone", "-q", remote, clone), check=True)
+
+            with patch.object(sweep, "WORK", work), patch.object(
+                sweep, "_github_repo_from_url", return_value="owner/project"
+            ):
+                sweep.clone_or_update(repo)
+
+            paths = {hit["path"] for hit in sweep.history_path_hits(clone, ["only"])}
+            self.assertEqual(paths, {"branch-only.txt", "pr-only.txt"})
+
 
 if __name__ == "__main__":
     unittest.main()
