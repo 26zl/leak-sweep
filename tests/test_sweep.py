@@ -303,6 +303,20 @@ class SweepRegressionTests(unittest.TestCase):
         self.assertIn('id = "watchlist-0"', config)
         self.assertIn("name'''suffix", config)
 
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_self_repo_is_only_the_tools_own_checkout(self):
+        with tempfile.TemporaryDirectory() as td:
+            checkout = Path(td).resolve()
+            nested = checkout / ".venv" / "lib" / "site-packages"
+            nested.mkdir(parents=True)
+            _git(checkout, "init", "-q")
+            _git(checkout, "remote", "add", "origin", "https://github.com/owner/project.git")
+
+            with patch.object(sweep, "MODULE_ROOT", checkout):
+                self.assertEqual(sweep._self_repo(), "owner/project")
+            with patch.object(sweep, "MODULE_ROOT", nested):
+                self.assertEqual(sweep._self_repo(), "")
+
     def test_repo_storage_uses_owner_to_avoid_name_collisions(self):
         first = sweep.repo_storage_name(
             {"name": "shared", "nameWithOwner": "first/shared"}

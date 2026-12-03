@@ -73,9 +73,15 @@ def _github_repo_from_url(value: str) -> str:
 
 
 def _self_repo() -> str:
-    """The tool's own GitHub repo (owner/name from origin) — never scan it."""
-    p = subprocess.run(["git", "-C", str(MODULE_ROOT), "remote", "get-url", "origin"],
-                       capture_output=True, text=True)
+    """The tool's own GitHub repo (owner/name from origin) — never scan it.
+
+    Only a checkout whose top level is this directory counts, so an install inside another
+    work tree (a project's .venv, a home directory kept in Git) cannot hide that repo.
+    """
+    top = run(["git", "-C", MODULE_ROOT, "rev-parse", "--show-toplevel"], check=False)
+    if top.returncode != 0 or Path(top.stdout.strip()).resolve() != MODULE_ROOT:
+        return ""
+    p = run(["git", "-C", MODULE_ROOT, "remote", "get-url", "origin"], check=False)
     return _github_repo_from_url(p.stdout)
 
 PROSE_EXT = {".md", ".txt", ".rst", ".html", ".htm", ".csv", ".json", ".ipynb",
