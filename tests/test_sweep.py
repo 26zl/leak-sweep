@@ -436,6 +436,18 @@ class SweepRegressionTests(unittest.TestCase):
             identities = [hit["identity"] for hit in result["identities"]]
             self.assertIn("Kari Østby <test@example.invalid>", identities)
 
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_history_path_hits_match_non_ascii_terms(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_repo(repo)
+            (repo / "søknad-østby.txt").write_text("x\n", encoding="utf-8")
+            _commit_all(repo, "one")
+
+            hits = sweep.history_path_hits(repo, ["Østby"])
+
+            self.assertEqual([hit["path"] for hit in hits], ["søknad-østby.txt"])
+
 
 if __name__ == "__main__":
     unittest.main()

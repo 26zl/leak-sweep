@@ -449,7 +449,9 @@ def commit_identities(d: Path, terms: list[str]) -> list[dict]:
 
 
 def history_path_hits(d: Path, terms: list[str]) -> list[dict]:
-    p = run(["git", "-C", d, "log", "--all", "--name-only", "--format="])
+    # By default git octal-escapes non-ASCII bytes in paths, so a term like "Østby" never matches.
+    p = run(["git", "-C", d, "-c", "core.quotePath=false", "log", "--all", "--name-only",
+             "--format="])
     paths = {line for line in p.stdout.splitlines() if line.strip()}
     return [{"term": t, "path": x}
             for t in terms for x in sorted(paths) if t.lower() in x.lower()]
