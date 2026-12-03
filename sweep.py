@@ -861,8 +861,10 @@ def binary_metadata_hits(d: Path, terms: list[str]) -> list[dict]:
     for root, dirs, fs in os.walk(d):
         dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
         for fn in fs:
-            if Path(fn).suffix.lower() in BINARY_META_EXT:
-                files.append(str(Path(root) / fn))
+            path = Path(root) / fn
+            # A committed symlink would make exiftool read a file outside the clone.
+            if path.suffix.lower() in BINARY_META_EXT and not path.is_symlink():
+                files.append(str(path))
     hits = []
     for i in range(0, len(files), 100):
         p = run(["exiftool", "-j", "-n", *files[i:i + 100]])

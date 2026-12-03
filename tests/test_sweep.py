@@ -187,6 +187,28 @@ class SweepRegressionTests(unittest.TestCase):
             self.assertIn("exif", result["deep_errors"][0])
             self.assertEqual(sweep.scan_error_count(result), 1)
 
+    def test_exif_scan_skips_symlinks_that_leave_the_clone(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside, clone = root / "outside", root / "clone"
+            outside.mkdir()
+            clone.mkdir()
+            (outside / "holiday.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+            (clone / "photo.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+            try:
+                (clone / "linked.jpg").symlink_to(outside / "holiday.jpg")
+            except OSError:
+                self.skipTest("symlinks are not available")
+            completed = subprocess.CompletedProcess([], 0, "[]", "")
+
+            with patch.object(sweep.shutil, "which", return_value="exiftool"), patch.object(
+                sweep, "run", return_value=completed
+            ) as run_mock:
+                sweep.binary_metadata_hits(clone, [])
+
+            scanned = run_mock.call_args.args[0][3:]
+            self.assertEqual([Path(path).name for path in scanned], ["photo.jpg"])
+
     def test_enabled_wiki_clone_failure_is_not_silently_ignored(self):
         repo = {
             "name": "fixture",
