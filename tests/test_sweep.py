@@ -386,6 +386,18 @@ class SweepRegressionTests(unittest.TestCase):
                 if os.name != "nt":
                     self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o755)
 
+    def test_watchlist_ignores_a_utf8_byte_order_mark(self):
+        with tempfile.TemporaryDirectory() as td:
+            personal = Path(td) / "personal.txt"
+            personal.write_text("# my identifiers\nkari@example.invalid\n", encoding="utf-8-sig")
+
+            with patch.object(sweep, "PERSONAL_FILE", personal):
+                self.assertEqual(sweep.load_watchlist(), ["kari@example.invalid"])
+
+            personal.write_text("kari@example.invalid\nKari Østby\n", encoding="utf-8-sig")
+            with patch.object(sweep, "PERSONAL_FILE", personal):
+                self.assertEqual(sweep.load_watchlist(), ["kari@example.invalid", "Kari Østby"])
+
     def test_known_region_flags_unknown_iso_codes(self):
         self.assertTrue(sweep.known_region("NO"))
         self.assertTrue(sweep.known_region("gb"))  # case-insensitive

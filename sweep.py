@@ -249,7 +249,7 @@ def load_watchlist() -> list[str]:
     if not PERSONAL_FILE.exists():
         return []
     terms = []
-    for line in PERSONAL_FILE.read_text(encoding="utf-8").splitlines():
+    for line in PERSONAL_FILE.read_text(encoding="utf-8-sig").splitlines():
         line = line.strip()
         if line and not line.startswith("#"):
             terms.append(line)
