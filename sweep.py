@@ -14,9 +14,10 @@ For each repo (cloned/updated under work/):
 
 Report: reports/report-<timestamp>.md + .json (both gitignored).
 
-Sensitive values (credit cards, national IDs, secrets) are masked in the report
-by default — pass --raw to write full values. Only scans repos you can access
-via `gh`; nothing leaves your machine except GitHub API calls and clones.
+Sensitive values (credit cards, national IDs, secrets, GPS coordinates) are masked
+in the report by default — pass --raw to write full values. Only scans repos you can
+access via `gh`; nothing leaves your machine except GitHub API calls and clones, and
+the public suffix list Presidio downloads once from publicsuffix.org.
 """
 from __future__ import annotations
 

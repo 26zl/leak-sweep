@@ -16,8 +16,11 @@ It looks for:
 - **Commit identities** (author/committer) and **file paths** matching your identifiers
 - **Beyond your own repos** (with `--deep`): repos you collaborate on, your public profile, gists, forks of your repos, EXIF/GPS in committed images, and a GitHub-wide search for your identifiers in *other people's* repos
 
-Nothing leaves your machine except requests and clones sent to GitHub. The
-optional `--search` check submits each watchlist term to GitHub's Search API.
+Nothing leaves your machine except requests and clones sent to GitHub, plus
+one download of the public suffix list from publicsuffix.org, which Presidio's
+email check fetches and caches on first use (no scanned data is sent with it;
+`--no-presidio` skips it). The optional `--search` check submits each watchlist
+term to GitHub's Search API.
 Sensitive values (cards, national IDs, secrets and GPS coordinates) are
 **masked in the report by default**.
 
