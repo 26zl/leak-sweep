@@ -103,6 +103,8 @@ def gitleaks_rules(regions: list[str]) -> list[tuple[str, str]]:
     for region in regions:
         row = REGISTRY.get(region)
         if row:
-            regex = r"(^|[^A-Za-z0-9])(" + row[1] + r")([^A-Za-z0-9]|$)"
+            # A zero-width \b leaves the separator for an adjacent ID; RE2's \b treats _ as a
+            # word character, so _ is matched explicitly.
+            regex = r"(^|[^A-Za-z0-9])(" + row[1] + r")(?:\b|_)"
             rules.append((f"national-id-{region}", regex))
     return rules

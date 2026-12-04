@@ -14,9 +14,10 @@ For each repo (cloned/updated under work/):
 
 Report: reports/report-<timestamp>.md + .json (both gitignored).
 
-Sensitive values (credit cards, national IDs, secrets) are masked in the report
-by default — pass --raw to write full values. Only scans repos you can access
-via `gh`; nothing leaves your machine except GitHub API calls and clones.
+Sensitive values (credit cards, national IDs, secrets, GPS coordinates) are masked
+in the report by default — pass --raw to write full values. Only scans repos you can
+access via `gh`; nothing leaves your machine except GitHub API calls and clones, and
+the public suffix list Presidio downloads once from publicsuffix.org.
 """
 from __future__ import annotations
 
@@ -73,9 +74,15 @@ def _github_repo_from_url(value: str) -> str:
 
 
 def _self_repo() -> str:
-    """The tool's own GitHub repo (owner/name from origin) — never scan it."""
-    p = subprocess.run(["git", "-C", str(MODULE_ROOT), "remote", "get-url", "origin"],
-                       capture_output=True, text=True)
+    """The tool's own GitHub repo (owner/name from origin) — never scan it.
+
+    Only a checkout whose top level is this directory counts, so an install inside another
+    work tree (a project's .venv, a home directory kept in Git) cannot hide that repo.
+    """
+    top = run(["git", "-C", MODULE_ROOT, "rev-parse", "--show-toplevel"], check=False)
+    if top.returncode != 0 or Path(top.stdout.strip()).resolve() != MODULE_ROOT:
+        return ""
+    p = run(["git", "-C", MODULE_ROOT, "remote", "get-url", "origin"], check=False)
     return _github_repo_from_url(p.stdout)
 
 PROSE_EXT = {".md", ".txt", ".rst", ".html", ".htm", ".csv", ".json", ".ipynb",
@@ -113,8 +120,9 @@ GPS_FIELDS = ("GPSLatitude", "GPSLongitude", "GPSPosition")
 
 
 def run(cmd, cwd=None, check=True, timeout=300):
-    p = subprocess.run([str(c) for c in cmd], cwd=cwd, text=True, capture_output=True,
-                       timeout=timeout)
+    # git and gh write UTF-8 whatever the locale, and old commits can hold other bytes.
+    p = subprocess.run([str(c) for c in cmd], cwd=cwd, capture_output=True, timeout=timeout,
+                       encoding="utf-8", errors="replace")
     if check and p.returncode != 0:
         raise RuntimeError(
             f"command failed ({p.returncode}): {' '.join(str(c) for c in cmd)}\n"
@@ -248,7 +256,7 @@ def load_watchlist() -> list[str]:
     if not PERSONAL_FILE.exists():
         return []
     terms = []
-    for line in PERSONAL_FILE.read_text(encoding="utf-8").splitlines():
+    for line in PERSONAL_FILE.read_text(encoding="utf-8-sig").splitlines():
         line = line.strip()
         if line and not line.startswith("#"):
             terms.append(line)
@@ -371,10 +379,12 @@ def repo_storage_name(repo: dict) -> str:
 def fetch_pull_refs(d: Path) -> None:
     """Fetch PR head refs so commits that live only in refs/pull/*/head (e.g. a
     squash-merged PR whose branch was deleted) are scanned too. Repos without pull
-    requests match nothing; any failure is ignored so the main scan still runs."""
+    requests match nothing; any failure is ignored so the main scan still runs.
+    They are kept under refs/pull/ because a destination inside refs/remotes/origin/
+    would let --prune delete remote-tracking branches named pull/<name>."""
     subprocess.run(
         ["git", "-C", str(d), "fetch", "origin", "--quiet", "--prune",
-         "+refs/pull/*/head:refs/remotes/origin/pull/*"],
+         "+refs/pull/*/head:refs/pull/*/head"],
         capture_output=True,
     )
 
@@ -448,7 +458,9 @@ def commit_identities(d: Path, terms: list[str]) -> list[dict]:
 
 
 def history_path_hits(d: Path, terms: list[str]) -> list[dict]:
-    p = run(["git", "-C", d, "log", "--all", "--name-only", "--format="])
+    # By default git octal-escapes non-ASCII bytes in paths, so a term like "Østby" never matches.
+    p = run(["git", "-C", d, "-c", "core.quotePath=false", "log", "--all", "--name-only",
+             "--format="])
     paths = {line for line in p.stdout.splitlines() if line.strip()}
     return [{"term": t, "path": x}
             for t in terms for x in sorted(paths) if t.lower() in x.lower()]
@@ -807,7 +819,7 @@ def _gh_search(endpoint: str, q: str, item_jq: str, cap: int = 60):
     p = subprocess.run(
         ["gh", "api", "-X", "GET", endpoint, "-f", f"q={q}", "-f", "per_page=100",
          "--jq", f'"TOTAL " + (.total_count | tostring), (.items[]? | {item_jq})'],
-        capture_output=True, text=True)
+        capture_output=True, encoding="utf-8", errors="replace")
     if p.returncode != 0:
         return -1, []
     if not any(line.startswith("TOTAL ") for line in p.stdout.splitlines()):
@@ -856,8 +868,10 @@ def binary_metadata_hits(d: Path, terms: list[str]) -> list[dict]:
     for root, dirs, fs in os.walk(d):
         dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
         for fn in fs:
-            if Path(fn).suffix.lower() in BINARY_META_EXT:
-                files.append(str(Path(root) / fn))
+            path = Path(root) / fn
+            # A committed symlink would make exiftool read a file outside the clone.
+            if path.suffix.lower() in BINARY_META_EXT and not path.is_symlink():
+                files.append(str(path))
     hits = []
     for i in range(0, len(files), 100):
         p = run(["exiftool", "-j", "-n", *files[i:i + 100]])

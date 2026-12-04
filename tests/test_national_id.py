@@ -1,4 +1,5 @@
 import os
+import re
 import unittest
 from unittest import mock
 
@@ -76,6 +77,20 @@ class GitleaksRulesTests(unittest.TestCase):
 
     def test_empty_for_no_regions(self):
         self.assertEqual(national_id.gitleaks_rules([]), [])
+
+    def test_rule_leaves_the_separator_for_an_adjacent_id(self):
+        regex = dict(national_id.gitleaks_rules(["NO"]))["national-id-NO"]
+        pattern = re.compile(regex, re.ASCII)  # RE2's \d and \b are ASCII-only
+        cases = {
+            "15108695088\n15108695088\n": ["15108695088", "15108695088"],
+            "15108695088,15108695088": ["15108695088", "15108695088"],
+            "12345678901 15108695088": ["12345678901", "15108695088"],
+            "id_15108695088_x": ["15108695088"],
+            "a15108695088 151086950881 15108695088b": [],
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual([m.group(2) for m in pattern.finditer(text)], expected)
 
 
 if __name__ == "__main__":

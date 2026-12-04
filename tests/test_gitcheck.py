@@ -1,5 +1,6 @@
 import io
 import os
+import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -94,6 +95,15 @@ class GitcheckSecurityTests(unittest.TestCase):
 
         self.assertNotIn(gitcheck.FAIL, gitcheck.results)
         gitcheck.results.clear()
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_git_output_is_utf8_and_legacy_bytes_do_not_crash(self):
+        with tempfile.TemporaryDirectory() as td:
+            config = Path(td) / "gitconfig"
+            config.write_bytes(b"[user]\n\tname = Kari \xc3\x98stby\n\tnick = Ola \xd8stby\n")
+            with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(config)}):
+                self.assertEqual(gitcheck.gitconf("user.name", "--global"), "Kari Østby")
+                self.assertEqual(gitcheck.gitconf("user.nick", "--global"), "Ola �stby")
 
 
 if __name__ == "__main__":

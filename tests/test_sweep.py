@@ -20,6 +20,21 @@ class EmptyAnalyzer:
         return []
 
 
+def _git(repo, *args, **kwargs):
+    return subprocess.run(("git", "-C", repo, *args), check=True, capture_output=True, **kwargs)
+
+
+def _init_repo(repo, name="Test User"):
+    for args in (("init", "-q"), ("config", "user.email", "test@example.invalid"),
+                 ("config", "user.name", name)):
+        _git(repo, *args)
+
+
+def _commit_all(repo, message):
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "--no-gpg-sign", "-m", message)
+
+
 class SweepRegressionTests(unittest.TestCase):
     def test_fast_scan_also_runs_for_prose_with_presidio_enabled(self):
         with tempfile.TemporaryDirectory() as td:
@@ -172,6 +187,28 @@ class SweepRegressionTests(unittest.TestCase):
             self.assertIn("exif", result["deep_errors"][0])
             self.assertEqual(sweep.scan_error_count(result), 1)
 
+    def test_exif_scan_skips_symlinks_that_leave_the_clone(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside, clone = root / "outside", root / "clone"
+            outside.mkdir()
+            clone.mkdir()
+            (outside / "holiday.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+            (clone / "photo.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+            try:
+                (clone / "linked.jpg").symlink_to(outside / "holiday.jpg")
+            except OSError:
+                self.skipTest("symlinks are not available")
+            completed = subprocess.CompletedProcess([], 0, "[]", "")
+
+            with patch.object(sweep.shutil, "which", return_value="exiftool"), patch.object(
+                sweep, "run", return_value=completed
+            ) as run_mock:
+                sweep.binary_metadata_hits(clone, [])
+
+            scanned = run_mock.call_args.args[0][3:]
+            self.assertEqual([Path(path).name for path in scanned], ["photo.jpg"])
+
     def test_enabled_wiki_clone_failure_is_not_silently_ignored(self):
         repo = {
             "name": "fixture",
@@ -265,6 +302,20 @@ class SweepRegressionTests(unittest.TestCase):
 
         self.assertIn('id = "watchlist-0"', config)
         self.assertIn("name'''suffix", config)
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_self_repo_is_only_the_tools_own_checkout(self):
+        with tempfile.TemporaryDirectory() as td:
+            checkout = Path(td).resolve()
+            nested = checkout / ".venv" / "lib" / "site-packages"
+            nested.mkdir(parents=True)
+            _git(checkout, "init", "-q")
+            _git(checkout, "remote", "add", "origin", "https://github.com/owner/project.git")
+
+            with patch.object(sweep, "MODULE_ROOT", checkout):
+                self.assertEqual(sweep._self_repo(), "owner/project")
+            with patch.object(sweep, "MODULE_ROOT", nested):
+                self.assertEqual(sweep._self_repo(), "")
 
     def test_repo_storage_uses_owner_to_avoid_name_collisions(self):
         first = sweep.repo_storage_name(
@@ -371,6 +422,18 @@ class SweepRegressionTests(unittest.TestCase):
                 if os.name != "nt":
                     self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o755)
 
+    def test_watchlist_ignores_a_utf8_byte_order_mark(self):
+        with tempfile.TemporaryDirectory() as td:
+            personal = Path(td) / "personal.txt"
+            personal.write_text("# my identifiers\nkari@example.invalid\n", encoding="utf-8-sig")
+
+            with patch.object(sweep, "PERSONAL_FILE", personal):
+                self.assertEqual(sweep.load_watchlist(), ["kari@example.invalid"])
+
+            personal.write_text("kari@example.invalid\nKari Østby\n", encoding="utf-8-sig")
+            with patch.object(sweep, "PERSONAL_FILE", personal):
+                self.assertEqual(sweep.load_watchlist(), ["kari@example.invalid", "Kari Østby"])
+
     def test_known_region_flags_unknown_iso_codes(self):
         self.assertTrue(sweep.known_region("NO"))
         self.assertTrue(sweep.known_region("gb"))  # case-insensitive
@@ -396,6 +459,80 @@ class SweepRegressionTests(unittest.TestCase):
         )
 
         self.assertIn(f"⚠ {md_code(value)}", report)
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_history_checks_decode_utf8_and_survive_legacy_bytes(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_repo(repo, name="Kari Østby")
+            (repo / "a.txt").write_text("x\n", encoding="utf-8")
+            _commit_all(repo, "one")
+            tree = _git(repo, "rev-parse", "HEAD^{tree}", text=True).stdout.strip()
+            head = _git(repo, "rev-parse", "HEAD", text=True).stdout.strip()
+            # A Latin-1 author without an encoding header, as in history imported from old tools.
+            legacy = (f"tree {tree}\nparent {head}\n".encode()
+                      + b"author Ola \xd8stby <ola@example.invalid> 1700000000 +0000\n"
+                      + b"committer Ola \xd8stby <ola@example.invalid> 1700000000 +0000\n"
+                      + b"\nlegacy\n")
+            commit = _git(repo, "hash-object", "-t", "commit", "-w", "--stdin",
+                          input=legacy).stdout.decode().strip()
+            _git(repo, "update-ref", "HEAD", commit)
+            result = sweep.empty_result({"name": "fixture", "isPrivate": True})
+
+            sweep.scan_tree(repo, result, None, ["Østby"], None, use_gitleaks=False)
+
+            identities = [hit["identity"] for hit in result["identities"]]
+            self.assertIn("Kari Østby <test@example.invalid>", identities)
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_history_path_hits_match_non_ascii_terms(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_repo(repo)
+            (repo / "søknad-østby.txt").write_text("x\n", encoding="utf-8")
+            _commit_all(repo, "one")
+
+            hits = sweep.history_path_hits(repo, ["Østby"])
+
+            self.assertEqual([hit["path"] for hit in hits], ["søknad-østby.txt"])
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_pull_request_refs_do_not_prune_branches_named_pull(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source, remote, work = root / "source", root / "remote.git", root / "work"
+            source.mkdir()
+            work.mkdir()
+            _init_repo(source)
+            _git(source, "branch", "-M", "main")
+            (source / "tracked.txt").write_text("one\n", encoding="utf-8")
+            _commit_all(source, "one")
+            _git(source, "checkout", "-q", "-b", "pull/fix-typo")
+            (source / "branch-only.txt").write_text("x\n", encoding="utf-8")
+            _commit_all(source, "branch")
+            _git(source, "checkout", "-q", "-b", "deleted-feature", "main")
+            (source / "pr-only.txt").write_text("x\n", encoding="utf-8")
+            _commit_all(source, "pull request")
+            _git(source, "checkout", "-q", "main")
+            subprocess.run(("git", "clone", "-q", "--bare", source, remote), check=True)
+            pr_head = _git(remote, "rev-parse", "deleted-feature", text=True).stdout.strip()
+            _git(remote, "update-ref", "refs/pull/7/head", pr_head)
+            _git(remote, "branch", "-q", "-D", "deleted-feature")
+            repo = {
+                "name": "project",
+                "nameWithOwner": "owner/project",
+                "defaultBranchRef": {"name": "main"},
+            }
+            clone = work / sweep.repo_storage_name(repo)
+            subprocess.run(("git", "clone", "-q", remote, clone), check=True)
+
+            with patch.object(sweep, "WORK", work), patch.object(
+                sweep, "_github_repo_from_url", return_value="owner/project"
+            ):
+                sweep.clone_or_update(repo)
+
+            paths = {hit["path"] for hit in sweep.history_path_hits(clone, ["only"])}
+            self.assertEqual(paths, {"branch-only.txt", "pr-only.txt"})
 
 
 if __name__ == "__main__":
