@@ -40,7 +40,7 @@ dependencies = [
 dev = [
     "build==1.6.1",
     "pip-audit==2.10.1",
-    "pip-licenses==5.5.5",
+    "pip-licenses==6.0.0",
     "pyright[nodejs]==1.1.414",
     "ruff==0.17.4",
     "setuptools==84.2.1",
