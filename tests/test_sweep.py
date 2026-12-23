@@ -823,7 +823,7 @@ class HistoryTests(unittest.TestCase):
             (repo / "fixture.txt").write_text(f"{key} # gitleaks:allow\n", encoding="utf-8")
             _commit_all(repo, "one")
             secrets = work / sweep.SECRETS_CONFIG_NAME
-            secrets.write_text(sweep.SECRETS_CONFIG_TEXT, encoding="utf-8")
+            sweep.write_private_text(secrets, sweep.SECRETS_CONFIG_TEXT)
 
             with patch.object(sweep, "WORK", work):
                 findings = sweep.gitleaks_scan(repo, secrets, "fixture")
