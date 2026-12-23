@@ -79,11 +79,12 @@ chmod 600 personal.txt
 Edit `personal.txt` with the identifiers you care about (emails, phone numbers,
 addresses, old usernames). Terms are literal text, matched case-insensitively
 with any run of whitespace and either Unicode form of letters like å. A term
-that is a phone number (7 or more digits) also matches with any spaces, dots,
-dashes or brackets between the digits, but not inside a longer number; list the
-variants with and without country code yourself. It is **gitignored** and the tool
-refuses to run if it ever becomes git-tracked. Its terms stay local unless you
-explicitly enable `--search` or `--deep`.
+that is a phone number or a date (7 or more digits) also matches with any spaces,
+dots, dashes, slashes or brackets between the digits. Write a phone number without
+the country code to find it with and without one (`+4790000000`, `90000000`); with
+`+47` in the term, only numbers with `+47` or `0047` match. The file is
+**gitignored** and the tool refuses to run if it ever becomes git-tracked. Its
+terms stay local unless you explicitly enable `--search` or `--deep`.
 
 > Runs natively on Python 3.11–3.14 on macOS, Linux and Windows. `setup.ps1`
 > creates the Windows virtual environment and restricts `personal.txt` to the

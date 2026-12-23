@@ -271,11 +271,12 @@ def _term_alternative(term: str) -> str:
     stripped = term.strip()
     digits = re.sub(r"\D", "", term)
     if len(digits) >= 7 and re.fullmatch(r"\+?[\d\s().\-/\u2010-\u2014\u2212\u00a0\u202f]+", stripped):
-        # Phone numbers and dates: any separators between the digits, but not inside a longer
-        # number; a leading + also matches the 00 international prefix.
+        # Phone numbers and dates: any separators between the digits. A match inside a longer number
+        # counts, because the country code is often written straight in front (4790000000).
+        # A leading + also matches the 00 international prefix.
         body = (_SEP + "{0,5}").join(digits)
         lead = rf"(?:\+|00){_SEP}{{0,5}}" if stripped.startswith("+") else ""
-        return rf"(?:^|[^0-9]){lead}{body}(?:[^0-9]|$)"
+        return lead + body
     return "".join(_SPACE if ch.isspace() else re.escape(ch)
                    for ch in re.sub(r"\s+", " ", stripped))
 

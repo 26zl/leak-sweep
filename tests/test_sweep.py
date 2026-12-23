@@ -580,12 +580,15 @@ class MatchingTests(unittest.TestCase):
         self.assertTrue(sweep.term_in("Kåre Nordmann", decomposed))
         self.assertTrue(sweep.term_in(decomposed, "Kåre Nordmann"))
 
-    def test_phone_terms_match_any_separator_but_not_longer_numbers(self):
+    def test_phone_terms_match_any_separator_and_a_glued_country_code(self):
         term = "+47 912 34 567"
         for text in ("+4791234567", "tel: +47 (912) 34-567.", "+47.912.34.567\n"):
             self.assertTrue(sweep.term_in(term, text), text)
-        self.assertFalse(sweep.term_in(term, "id +479123456789"))
         self.assertTrue(sweep.term_in("5551234567", "+1 (555) 123-4567"))
+        for local in ("91234567", "912 34 567"):
+            for text in ("+4791234567", "4791234567", "004791234567", "tel:+47-91234567"):
+                self.assertTrue(sweep.term_in(local, text), (local, text))
+        self.assertFalse(sweep.term_in(term, "91234567"))
 
     def test_hit_straddling_a_hard_cut_is_found_in_chunks(self):
         old_max = sweep.MAX_FILE_BYTES
@@ -609,7 +612,6 @@ class MatchingTests(unittest.TestCase):
     def test_terms_match_unicode_separators_and_00_prefix(self):
         self.assertTrue(sweep.term_in("01/02/1990", "born 01\u201102\u20131990"))
         self.assertTrue(sweep.term_in("+47 912 34 567", "tel 0047\u00a0912\u202f34 567"))
-        self.assertFalse(sweep.term_in("01/02/1990", "id 101/02/19901"))
 
     @unittest.skipUnless(shutil.which("git") and shutil.which("gitleaks"),
                          "git and gitleaks are required")
