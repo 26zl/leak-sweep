@@ -649,6 +649,18 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual([v for e, v in hits if e == "CREDIT_CARD"],
                          ["4111 1111 1111 1111", "4111-1111-1111-1111"])
 
+    def test_card_numbers_next_to_other_digits_are_found(self):
+        for card in ("4111111111111111", "4111 1111 1111 1111", "378282246310005", "3782 822463 10005"):
+            for text in (f"{card} 12/27 123", f"2025-12-01 {card}", f"1 {card}", f"5100 {card}",
+                         f"{card}-123"):
+                hits = []
+                sweep.fast_scan(text, "f", lambda e, v, *_a, **_k: hits.append((e, v)), "NO", [])
+                self.assertIn(("CREDIT_CARD", card), hits, text)
+        hits = []
+        sweep.fast_scan("4111111111111111 " + "9" * 30 + " 41111111111111112", "f",
+                        lambda e, v, *_a, **_k: hits.append((e, v)), "NO", [])
+        self.assertEqual([v for e, v in hits if e == "CREDIT_CARD"], ["4111111111111111"])
+
 
 class FileReadingTests(unittest.TestCase):
     def test_sniff_encoding(self):
@@ -740,7 +752,7 @@ class HistoryTests(unittest.TestCase):
 
             self.assertNotEqual(sweep.fetch_pull_refs(repo), "")
 
-    def test_gitleaks_scan_ignores_repo_controlled_files(self):
+    def test_only_the_secret_rules_respect_what_the_repo_allows(self):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             clone = work / "clone"
@@ -759,10 +771,17 @@ class HistoryTests(unittest.TestCase):
             ):
                 sweep.gitleaks_scan(clone, work / "personal.toml", "fixture")
 
-            command = seen["command"]
-            self.assertEqual(Path(command[-1]), clone / ".git")
-            self.assertIn("--ignore-gitleaks-allow", command)
-            self.assertEqual(seen["cwd"], work)
+                command = seen["command"]
+                self.assertEqual(Path(command[-1]), clone / ".git")
+                self.assertIn("--ignore-gitleaks-allow", command)
+                self.assertEqual(seen["cwd"], work)
+
+                sweep.gitleaks_scan(clone, work / sweep.SECRETS_CONFIG_NAME, "fixture")
+
+                command = seen["command"]
+                self.assertEqual(Path(command[-1]), clone)
+                self.assertNotIn("--ignore-gitleaks-allow", command)
+                self.assertEqual(seen["cwd"], work)
 
     @unittest.skipUnless(shutil.which("gitleaks"), "gitleaks is required")
     def test_personal_rules_are_not_hidden_by_the_default_allowlist(self):
@@ -790,6 +809,26 @@ class HistoryTests(unittest.TestCase):
 
             files = {f["File"] for f in findings}
             self.assertEqual(files, {"logo.svg", "go.sum", "allowed.txt", "ignored.txt"})
+
+    @unittest.skipUnless(shutil.which("gitleaks"), "gitleaks is required")
+    def test_secrets_marked_as_allowed_in_the_repo_stay_silent(self):
+        key = "AKIA" + "Z7Q2XK5M3WR6TB4N"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, work = root / "repo", root / "work"
+            repo.mkdir()
+            work.mkdir()
+            _init_repo(repo)
+            (repo / "leaked.txt").write_text(f"{key}\n", encoding="utf-8")
+            (repo / "fixture.txt").write_text(f"{key} # gitleaks:allow\n", encoding="utf-8")
+            _commit_all(repo, "one")
+            secrets = work / sweep.SECRETS_CONFIG_NAME
+            secrets.write_text(sweep.SECRETS_CONFIG_TEXT, encoding="utf-8")
+
+            with patch.object(sweep, "WORK", work):
+                findings = sweep.gitleaks_scan(repo, secrets, "fixture")
+
+            self.assertEqual({f["File"] for f in findings}, {"leaked.txt"})
 
 
 class DeepCheckTests(unittest.TestCase):

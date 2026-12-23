@@ -115,6 +115,10 @@ class GitcheckSecurityTests(unittest.TestCase):
         self.assertIn("pull.rebase merges", out.getvalue())
         gitcheck.results.clear()
 
+    def test_githubs_own_addresses_are_not_reported_as_personal(self):
+        log = "1+a@users.noreply.github.com\nnoreply@github.com\n\nkari@corp.example\nkari@corp.example\n"
+        self.assertEqual(gitcheck.personal_emails(log), ["kari@corp.example"])
+
     @unittest.skipUnless(shutil.which("git"), "git is required")
     def test_git_output_is_utf8_and_legacy_bytes_do_not_crash(self):
         with tempfile.TemporaryDirectory() as td:

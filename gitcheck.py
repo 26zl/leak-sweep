@@ -91,6 +91,12 @@ def github_slug(remote: str) -> str:
     return match.group(1).removesuffix(".git") if match else ""
 
 
+def personal_emails(log: str) -> list[str]:
+    """Addresses in `git log` output other than GitHub's noreply aliases and its web committer."""
+    return sorted({e for e in log.splitlines() if e.strip() and e != "noreply@github.com"
+                   and not e.endswith("@users.noreply.github.com")})
+
+
 def install_hint(tool: str) -> str:
     if sys.platform == "win32":
         return {
@@ -506,15 +512,14 @@ def main():
         rc, _, _ = run("git", "rev-parse", "--verify", "HEAD")
         if rc == 0:
             _, emails, _ = run("git", "log", "--all", "--format=%ae%n%ce")
-            addrs = {e for e in emails.splitlines() if e.strip()}
-            real = sorted(e for e in addrs if not e.endswith("@users.noreply.github.com"))
+            real = personal_emails(emails)
             if real:
                 report(WARN, "commit emails in history",
                        f"{len(real)} non-noreply: {', '.join(real[:3])}"
                        + (" …" if len(real) > 3 else ""),
                        "these are baked into history and pushed; rewrite with git-filter-repo "
                        "if this repo is/goes public")
-            elif addrs:
+            elif emails.strip():
                 report(OK, "commit emails in history", "all GitHub noreply")
 
     section("GitHub Desktop")
