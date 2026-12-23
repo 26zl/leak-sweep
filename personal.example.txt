@@ -1,4 +1,5 @@
-# personal.txt — one search term per line (literal text, not regex, case-insensitive).
+# personal.txt — one search term per line (literal text, not regex, case-insensitive;
+# whitespace may vary, and phone numbers match with any separators between the digits).
 # Copy this file to personal.txt and fill in your own values.
 # Terms stay local unless you explicitly enable --search or --deep.
 #

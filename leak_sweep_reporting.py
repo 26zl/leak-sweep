@@ -25,7 +25,25 @@ def finding_count(res: dict) -> int:
     return (len(res["secrets"]) + len(res["watchlist_history"]) + len(res.get("national_id_history", []))
             + len(res["pii"]) + len(res["identities"]) + len(res["path_hits"])
             + len(res.get("exif", [])) + len(res.get("releases", []))
+            + len(res.get("issues", [])) + len(res.get("messages", []))
             + len(res.get("actions", [])))
+
+
+def coverage_gaps(res: dict) -> list[str]:
+    """What the scan of one repo could not read, so a clean result is not mistaken for a full one."""
+    st = res.get("stats", {})
+    gaps = []
+    if st.get("skipped_big"):
+        gaps.append(f"{st['skipped_big']} text file(s) over 32 MB not scanned")
+    if st.get("skipped_lfs"):
+        gaps.append(f"{st['skipped_lfs']} Git LFS file(s): only the pointer is scanned, "
+                    "not the content")
+    if st.get("submodules"):
+        gaps.append(f"{st['submodules']} submodule(s) not scanned (scan those repos separately)")
+    if st.get("skipped_dirs"):
+        gaps.append(f"{st['skipped_dirs']} vendored or build director(ies) skipped by the "
+                    "file scan (history is still covered by gitleaks)")
+    return gaps
 
 
 def redact_results(results: list[dict], raw: bool) -> list[dict]:
@@ -58,8 +76,11 @@ def redact_results(results: list[dict], raw: bool) -> list[dict]:
             p["value"] = redact(p["entity"], p["value"], False)
         for h in r.get("exif", []):
             h["value"] = redact(h["field"], h["value"], False)
-        for h in r.get("releases", []):
-            h["value"] = redact(h["entity"], h["value"], False)
+        for key in ("releases", "issues", "messages"):
+            for h in r.get(key, []):
+                h["value"] = redact(h["entity"], h["value"], False)
+        for f in r.get("watchlist_history", []):
+            f.pop("Line", None)
     return out
 
 
@@ -97,6 +118,31 @@ def md_table(value) -> str:
     return str(value).replace("\r", " ").replace("\n", " ").replace("|", "\\|")
 
 
+NOT_COVERED = (
+    "Never read: binary and compressed files (images, PDFs, Office files, archives; only their "
+    "paths are checked, and their metadata with --exif), text that git stores as binary (for "
+    "example UTF-16 files in history), Git LFS content, submodules, GitHub Discussions, "
+    "repository settings and project boards.",
+    "Current-tree checks (emails, phones, cards, IPs, names) only see the default branch's "
+    "latest files; history is covered for secrets, watchlist terms and national IDs.",
+    "Only with flags: wikis (--wiki), releases (--releases), issues, pull requests and "
+    "comments (--issues), Actions logs (--actions, last 5 runs), gists, forks, profile, "
+    "GitHub-wide search (--deep turns on all of them).",
+)
+
+
+def coverage_section(results: list[dict], meta: dict) -> list[str]:
+    L = ["## Coverage", ""]
+    L.extend(f"- {n}" for n in meta.get("notes", []))
+    for r in results:
+        gaps = coverage_gaps(r)
+        if gaps and not r["error"]:
+            L.append(f"- {md_code(r['repo'])}: " + "; ".join(gaps))
+    L.extend(f"- {n}" for n in NOT_COVERED)
+    L.append("")
+    return L
+
+
 def render_md(results: list[dict], meta: dict, raw: bool = False, extras: dict | None = None) -> str:
     L = [f"# Leak report — {meta['when']}", ""]
     L.append(f"Scanned **{len(results)}** repos for {md_code(meta['user'])} · "
@@ -132,6 +178,7 @@ def render_md(results: list[dict], meta: dict, raw: bool = False, extras: dict |
                      f"⚠ {md_table(md_code(r['error']))} |||||||")
         else:
             other = (len(r.get("exif", [])) + len(r.get("releases", []))
+                     + len(r.get("issues", [])) + len(r.get("messages", []))
                      + len(r.get("actions", [])))
             L.append(f"| {r['repo']} | {vis} | {len(r['secrets'])} | "
                      f"{len(r['watchlist_history'])} | {len(r.get('national_id_history', []))} | "
@@ -141,6 +188,7 @@ def render_md(results: list[dict], meta: dict, raw: bool = False, extras: dict |
     L.append(f"**{len(clean)}** repos with no findings: " +
              (", ".join(r["repo"] for r in clean) if clean else "—"))
     L.append("")
+    L.extend(coverage_section(results, meta))
 
     for r in dirty:
         if r["error"] and finding_count(r) == 0:
@@ -218,6 +266,14 @@ def render_md(results: list[dict], meta: dict, raw: bool = False, extras: dict |
             if len(r["path_hits"]) > 30:
                 L.append(f"- … {len(r['path_hits']) - 30} more in the JSON report")
             L.append("")
+        if r.get("messages"):
+            L.append("### Commit and tag messages")
+            for h in r["messages"][:30]:
+                L.append(f"- **{h['entity']}** in {md_code(h['where'])}: "
+                         f"{md_code(redact(h['entity'], h['value'], raw))}")
+            if len(r["messages"]) > 30:
+                L.append(f"- … {len(r['messages']) - 30} more in the JSON report")
+            L.append("")
         if r.get("exif"):
             L.append("### Metadata in committed binaries (exiftool)")
             for h in r["exif"]:
@@ -229,6 +285,14 @@ def render_md(results: list[dict], meta: dict, raw: bool = False, extras: dict |
             for h in r["releases"]:
                 L.append(f"- **{h['entity']}** in {md_code(h['where'])}: "
                          f"{md_code(redact(h['entity'], h['value'], raw))}")
+            L.append("")
+        if r.get("issues"):
+            L.append("### Issues, pull requests and comments")
+            for h in r["issues"][:30]:
+                L.append(f"- **{h['entity']}** in {md_code(h['where'])}: "
+                         f"{md_code(redact(h['entity'], h['value'], raw))}")
+            if len(r["issues"]) > 30:
+                L.append(f"- … {len(r['issues']) - 30} more in the JSON report")
             L.append("")
         if r.get("actions"):
             L.append("### GitHub Actions logs (watchlist)")
@@ -266,7 +330,8 @@ def render_md(results: list[dict], meta: dict, raw: bool = False, extras: dict |
         if pr.get("social"):
             L.append(f"- **linked accounts**: "
                      f"{', '.join(md_code(x) for x in pr['social'])}")
-        L.append(f"<sub>{pr.get('public_repos')} public repos · {pr.get('followers')} followers</sub>")
+        if not pr.get("error"):
+            L.append(f"<sub>{pr.get('public_repos')} public repos · {pr.get('followers')} followers</sub>")
         L.append("")
     if ex.get("search"):
         L.append("## GitHub-wide search (best-effort — misses archived/non-indexed repos)")
