@@ -106,10 +106,11 @@ MAX_ACTIONS_UNPACKED_BYTES = 200 * 1024 * 1024
 NER_ENTITIES = ["EMAIL_ADDRESS", "PHONE_NUMBER", "PERSON", "LOCATION",
                 "CREDIT_CARD", "IBAN_CODE", "IP_ADDRESS"]
 
-# Bounded quantifiers and the lookbehind keep this linear on long runs of word characters;
-# an unbounded local part is quadratic and stalls on a 500 KB file without an "@".
+# The bounded quantifiers keep this fast on long runs of word characters; an unbounded local
+# part is quadratic and stalls on a 500 KB file without an "@". No lookbehind, so an address
+# right after a long run is still found.
 EMAIL_RE = re.compile(
-    r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,255}\.[A-Za-z]{2,63}")
+    r"[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,255}\.[A-Za-z]{2,63}")
 BORING_EMAIL_RE = re.compile(
     r"(@example\.(com|org|net)$|@users\.noreply\.github\.com$|^git@github\.com$"
     r"|^noreply@|^no-reply@|@(localhost|test|invalid)\.)", re.I)
@@ -258,16 +259,25 @@ def known_region(region: str) -> bool:
     return region.upper() in phonenumbers.SUPPORTED_REGIONS
 
 
+# Separators allowed between the digits of a phone-like term: whitespace, brackets, dots, slashes,
+# hyphens and the Unicode dashes and spaces that pasted numbers and dates often carry. Written
+# as literal characters so the same pattern is valid in Python and in Go RE2.
+_SEP = "[\\s().\\-/\u2010\u2011\u2012\u2013\u2014\u2212\u00a0\u202f]"
+_SPACE = "[\\s\u00a0\u202f]+"
+
+
 def _term_alternative(term: str) -> str:
     """One regex (valid in both Python and Go RE2) for a watchlist term as written."""
+    stripped = term.strip()
     digits = re.sub(r"\D", "", term)
-    if len(digits) >= 7 and re.fullmatch(r"\+?[\d\s().\-/]+", term.strip()):
-        # Phone numbers: any run of spaces, dots, dashes or brackets between the digits.
-        body = r"[\s().\-]{0,3}".join(digits)
-        plus = r"\+" if term.strip().startswith("+") else ""
-        return rf"(?:^|[^0-9]){plus}{body}(?:[^0-9]|$)"
-    return "".join(r"\s+" if ch.isspace() else re.escape(ch)
-                   for ch in re.sub(r"\s+", " ", term.strip()))
+    if len(digits) >= 7 and re.fullmatch(r"\+?[\d\s().\-/\u2010-\u2014\u2212\u00a0\u202f]+", stripped):
+        # Phone numbers and dates: any separators between the digits, but not inside a longer
+        # number; a leading + also matches the 00 international prefix.
+        body = (_SEP + "{0,5}").join(digits)
+        lead = rf"(?:\+|00){_SEP}{{0,5}}" if stripped.startswith("+") else ""
+        return rf"(?:^|[^0-9]){lead}{body}(?:[^0-9]|$)"
+    return "".join(_SPACE if ch.isspace() else re.escape(ch)
+                   for ch in re.sub(r"\s+", " ", stripped))
 
 
 @lru_cache(maxsize=None)
@@ -606,7 +616,7 @@ def text_chunks(text: str):
             if newline > start:
                 end = newline + 1
             else:
-                overlap = 256
+                overlap = 512
         piece = text[start:end]
         yield line0, piece
         line0 += piece.count("\n")

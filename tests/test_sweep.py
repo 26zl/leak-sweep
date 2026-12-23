@@ -537,12 +537,32 @@ class SweepRegressionTests(unittest.TestCase):
             self.assertEqual(paths, {"branch-only.txt", "pr-only.txt"})
 
 
+SELF_MATCH_TERMS = [
+    "01/02/1990", "01.02.1990", "01-02-1990", "01 02 1990", "1990-02-01",
+    "(022) 33/44 55", "+47 912 34 567", "+47-912-34-567", "912 34 567", "+1 (555) 123-4567",
+    "555.123.4567", "(+47) 91234567",
+    ",leading comma", "trailing dot.", "(brackets)", "-dash-", "'quoted'",
+    "a+b(c)[d]{e}|f^g$h\\i*j?k.l", "C:\\Users\\kari", "50% off #1 & more ~tilde",
+    "Kåre Østby", unicodedata.normalize("NFD", "Kåre Østby"), "Åse Ærø",
+    "kari.ostby+tag@synthetic.invalid", "o'brien@synthetic.invalid",
+    "Storgata 12, 0155 Oslo", "Storgata  12,\t0155 Oslo", "12 Example Street, Apt 4B",
+]
+
+
 class MatchingTests(unittest.TestCase):
     def test_email_regex_is_linear_on_long_runs_without_an_at_sign(self):
         for text in ("a" * 300_000, "a@" + "b" * 300_000, "x@" + "b." * 150_000):
             started = time.monotonic()
             list(sweep.EMAIL_RE.finditer(text))
             self.assertLess(time.monotonic() - started, 5)
+
+    def test_email_regex_finds_an_address_after_a_long_word_run(self):
+        found = [m.group(0) for m in sweep.EMAIL_RE.finditer("a" * 70 + ".ola@outlook.com")]
+        self.assertEqual(len(found), 1)
+        self.assertTrue(found[0].endswith("ola@outlook.com"))
+        started = time.monotonic()
+        list(sweep.EMAIL_RE.finditer("a" * 500_000))
+        self.assertLess(time.monotonic() - started, 10)
 
     def test_email_regex_still_finds_normal_addresses(self):
         found = [m.group(0) for m in sweep.EMAIL_RE.finditer(
@@ -566,6 +586,52 @@ class MatchingTests(unittest.TestCase):
             self.assertTrue(sweep.term_in(term, text), text)
         self.assertFalse(sweep.term_in(term, "id +479123456789"))
         self.assertTrue(sweep.term_in("5551234567", "+1 (555) 123-4567"))
+
+    def test_hit_straddling_a_hard_cut_is_found_in_chunks(self):
+        old_max = sweep.MAX_FILE_BYTES
+        sweep.MAX_FILE_BYTES = 2000
+        try:
+            for hit in ("kari.late@corp.no", "4111 1111 1111 1111", "15108695088"):
+                for shift in range(-len(hit) - 2, 3):
+                    text = "a" * (2000 + shift) + " " + hit + " " + "b" * 3000
+                    found = set()
+                    for offset, piece in sweep.text_chunks(text):
+                        sweep.fast_scan(piece, "f", lambda e, v, *a, **k: found.add(v), "NO", ["NO"], offset)
+                    self.assertTrue(any(hit in v or v in hit for v in found), (hit, shift))
+        finally:
+            sweep.MAX_FILE_BYTES = old_max
+
+    def test_every_term_matches_itself_verbatim(self):
+        for term in SELF_MATCH_TERMS:
+            for text in (term, f"x {term}.", f"({term})", f"a\n{term}\nb"):
+                self.assertTrue(sweep.term_in(term, text), (term, text))
+
+    def test_terms_match_unicode_separators_and_00_prefix(self):
+        self.assertTrue(sweep.term_in("01/02/1990", "born 01\u201102\u20131990"))
+        self.assertTrue(sweep.term_in("+47 912 34 567", "tel 0047\u00a0912\u202f34 567"))
+        self.assertFalse(sweep.term_in("01/02/1990", "id 101/02/19901"))
+
+    @unittest.skipUnless(shutil.which("git") and shutil.which("gitleaks"),
+                         "git and gitleaks are required")
+    def test_every_term_matches_itself_in_gitleaks(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, work = root / "repo", root / "work"
+            repo.mkdir()
+            work.mkdir()
+            _init_repo(repo)
+            for i, term in enumerate(SELF_MATCH_TERMS):
+                (repo / f"f{i}.txt").write_text(f"before {term} after\n", encoding="utf-8")
+            _commit_all(repo, "terms")
+            personal = work / "personal.toml"
+            personal.write_text(sweep.gitleaks_config_text(SELF_MATCH_TERMS, []), encoding="utf-8")
+
+            with patch.object(sweep, "WORK", work):
+                findings = sweep.gitleaks_scan(repo, personal, "fixture")
+
+            found = {(f["File"], f["RuleID"]) for f in findings}
+            for i, term in enumerate(SELF_MATCH_TERMS):
+                self.assertIn((f"f{i}.txt", f"watchlist-{i}"), found, term)
 
     def test_gitleaks_rules_use_the_flexible_pattern_without_the_default_allowlist(self):
         config = sweep.gitleaks_config_text(["Kari Østby", "+47 912 34 567"], ["NO"])
