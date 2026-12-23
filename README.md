@@ -214,8 +214,9 @@ deleted files, through gitleaks over the whole history (secrets, your watchlist
 terms, national IDs), plus commit identities, file paths, commit and tag messages.
 For your own terms and national IDs, gitleaks' default allowlist, `gitleaks:allow`
 comments and a committed `.gitleaksignore` are switched off; for secrets they still
-count, so known false positives stay quiet. The current default-branch files also get the email, phone, card,
-IP and national-ID regexes and, unless `--no-presidio`, name and location NER.
+count, so known false positives stay quiet. The current default-branch files also
+get the email, phone, card, IP and national-ID regexes and, unless
+`--no-presidio`, name and location NER.
 
 Not scanned, and listed under "Coverage" in every report:
 
