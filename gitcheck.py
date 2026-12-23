@@ -159,9 +159,12 @@ def check_git_behavior():
     pull_rebase = gitconf("pull.rebase", "--global").lower()
     pull_ff = gitconf("pull.ff", "--global").lower()
     valid_rebase = (git_bool(pull_rebase) is not None
-                    or pull_rebase in {"merges", "interactive", "preserve"})
+                    or pull_rebase in {"merges", "interactive"})
     valid_ff = git_bool(pull_ff) is not None or pull_ff == "only"
-    if pull_rebase and not valid_rebase:
+    if pull_rebase == "preserve":
+        report(FAIL, "pull.rebase", "'preserve' was removed from Git and makes git pull fail",
+               "git config --global pull.rebase merges")
+    elif pull_rebase and not valid_rebase:
         report(FAIL, "pull.rebase", f"invalid value: {pull_rebase!r}")
     elif pull_ff and not valid_ff:
         report(FAIL, "pull.ff", f"invalid value: {pull_ff!r}")
@@ -502,7 +505,7 @@ def main():
 
         rc, _, _ = run("git", "rev-parse", "--verify", "HEAD")
         if rc == 0:
-            _, emails, _ = run("git", "log", "--all", "--format=%ae")
+            _, emails, _ = run("git", "log", "--all", "--format=%ae%n%ce")
             addrs = {e for e in emails.splitlines() if e.strip()}
             real = sorted(e for e in addrs if not e.endswith("@users.noreply.github.com"))
             if real:
