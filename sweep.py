@@ -32,14 +32,17 @@ import re
 import shutil
 import subprocess
 import sys
+import unicodedata
 from bisect import bisect_right
 from collections import Counter
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import national_id
 from leak_sweep_reporting import (
+    coverage_gaps,
     finding_count,
     redact,
     redact_extras,
@@ -52,6 +55,7 @@ try:
 except ImportError:
     phonenumbers = None
 
+ConfigPaths = Path | list[Path] | None
 MODULE_ROOT = Path(__file__).resolve().parent
 __version__ = "1.0.0"
 
@@ -90,9 +94,11 @@ PROSE_EXT = {".md", ".txt", ".rst", ".html", ".htm", ".csv", ".json", ".ipynb",
 SKIP_DIRS = {".git", "node_modules", "vendor", "dist", "build", ".venv", "venv",
              "__pycache__", ".next", ".terraform", "target", ".tox"}
 MAX_FILE_BYTES = 512 * 1024
+MAX_CHUNKED_FILE_BYTES = 32 * 1024 * 1024   # larger text files are scanned in chunks up to here
 MAX_NER_FILES = 400
 MAX_NER_CHARS = 200_000
 HUGE_REPO_KB = 2_000_000      # ~2 GB: repo is skipped with a notice
+LONG_TIMEOUT = 1800           # seconds for a clone or a gitleaks pass over a large history
 MAX_ACTIONS_ZIP_BYTES = 100 * 1024 * 1024
 MAX_ACTION_LOG_BYTES = 20 * 1024 * 1024
 MAX_ACTIONS_UNPACKED_BYTES = 200 * 1024 * 1024
@@ -100,7 +106,11 @@ MAX_ACTIONS_UNPACKED_BYTES = 200 * 1024 * 1024
 NER_ENTITIES = ["EMAIL_ADDRESS", "PHONE_NUMBER", "PERSON", "LOCATION",
                 "CREDIT_CARD", "IBAN_CODE", "IP_ADDRESS"]
 
-EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+# The bounded quantifiers keep this fast on long runs of word characters; an unbounded local
+# part is quadratic and stalls on a 500 KB file without an "@". No lookbehind, so an address
+# right after a long run is still found.
+EMAIL_RE = re.compile(
+    r"[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,255}\.[A-Za-z]{2,63}")
 BORING_EMAIL_RE = re.compile(
     r"(@example\.(com|org|net)$|@users\.noreply\.github\.com$|^git@github\.com$"
     r"|^noreply@|^no-reply@|@(localhost|test|invalid)\.)", re.I)
@@ -108,7 +118,10 @@ BORING_EMAIL_RE = re.compile(
 FILE_EXT_TLDS = {"png", "jpg", "jpeg", "gif", "svg", "webp", "ico", "css", "js",
                  "mjs", "cjs", "ts", "tsx", "jsx", "map", "html", "json", "lock",
                  "yml", "yaml", "py", "sh", "xml", "gz", "zip", "min", "scss"}
-CC_RE = re.compile(r"(?<!\d)(?:4\d{15}|5[1-5]\d{14}|3[47]\d{13})(?!\d)")
+# Card numbers as written: contiguous or grouped with single spaces or dashes. The lookahead tries
+# every position, so a date, an expiry or another number beside the card does not hide it.
+CC_RE = re.compile(r"(?<!\d)(?=((?:4\d{3}|5[1-5]\d{2})(?:[ -]?\d{4}){3}(?!\d)"
+                   r"|3[47]\d{2}[ -]?\d{6}[ -]?\d{5}(?!\d)))")
 IP_RE = re.compile(r"(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?!\d)")
 PERSON_OK_RE = re.compile(r"[A-Za-zÆØÅæøåÉéÜü' .\-]{4,60}")
 
@@ -247,6 +260,48 @@ def known_region(region: str) -> bool:
     return region.upper() in phonenumbers.SUPPORTED_REGIONS
 
 
+# Separators allowed between the digits of a phone-like term: whitespace, brackets, dots, slashes,
+# hyphens and the Unicode dashes and spaces that pasted numbers and dates often carry. Written
+# as literal characters so the same pattern is valid in Python and in Go RE2.
+_SEP = "[\\s().\\-/\u2010\u2011\u2012\u2013\u2014\u2212\u00a0\u202f]"
+_SPACE = "[\\s\u00a0\u202f]+"
+
+
+def _term_alternative(term: str) -> str:
+    """One regex (valid in both Python and Go RE2) for a watchlist term as written."""
+    stripped = term.strip()
+    digits = re.sub(r"\D", "", term)
+    if len(digits) >= 7 and re.fullmatch(r"\+?[\d\s().\-/\u2010-\u2014\u2212\u00a0\u202f]+", stripped):
+        # Phone numbers and dates: any separators between the digits. A match inside a longer number
+        # counts, because the country code is often written straight in front (4790000000).
+        # A leading + also matches the 00 international prefix.
+        body = (_SEP + "{0,5}").join(digits)
+        lead = rf"(?:\+|00){_SEP}{{0,5}}" if stripped.startswith("+") else ""
+        return lead + body
+    return "".join(_SPACE if ch.isspace() else re.escape(ch)
+                   for ch in re.sub(r"\s+", " ", stripped))
+
+
+@lru_cache(maxsize=None)
+def term_regex(term: str) -> str:
+    """Case-insensitive pattern for a watchlist term: whitespace and phone separators are
+    flexible and both Unicode normalisation forms match (decomposed "å" on macOS filesystems)."""
+    forms = list(dict.fromkeys(unicodedata.normalize(f, term) for f in ("NFC", "NFD")))
+    alternatives = [_term_alternative(f) for f in forms]
+    body = alternatives[0] if len(alternatives) == 1 else "(?:" + "|".join(alternatives) + ")"
+    return "(?i)" + body
+
+
+@lru_cache(maxsize=None)
+def _term_compiled(term: str):
+    return re.compile(term_regex(term))
+
+
+def term_in(term: str, text: str) -> bool:
+    """True if a watchlist term occurs in `text` (see term_regex for what counts)."""
+    return _term_compiled(term).search(text) is not None
+
+
 def make_line_lookup(text: str):
     nl = [m.start() for m in re.finditer("\n", text)]
     return lambda pos: bisect_right(nl, pos) + 1
@@ -263,51 +318,71 @@ def load_watchlist() -> list[str]:
     return terms
 
 
+# The default rules carry an allowlist (lock files, .svg, go.sum, ...) that would also hide your
+# own identifiers, so they run in a separate pass from the watchlist and national-ID rules.
+SECRETS_CONFIG_NAME = "gitleaks-secrets.toml"
+SECRETS_CONFIG_TEXT = "# Generated by sweep.py\n[extend]\nuseDefault = true\n"
+
+
 def gitleaks_config_text(terms: list[str], regions=()) -> str:
-    lines = ["# Generated by sweep.py — do not edit by hand",
-             "[extend]", "useDefault = true", ""]
+    """Watchlist and national-ID rules only, with no allowlist."""
+    lines = ["# Generated by sweep.py"]
     for rule_id, regex in national_id.gitleaks_rules(list(regions)):
         lines += [
+            "",
             "[[rules]]",
             f'id = "{rule_id}"',
             'description = "Possible national ID (validated by sweep.py)"',
             f"regex = {json.dumps(regex, ensure_ascii=False)}",
             "secretGroup = 2",
-            "",
         ]
     for i, t in enumerate(terms):
-        pattern = "(?i)" + re.escape(t)
         lines += [
+            "",
             "[[rules]]",
             f'id = "watchlist-{i}"',
             f'description = "Match on personal watchlist term #{i}"',
-            f"regex = {json.dumps(pattern, ensure_ascii=False)}",
-            "",
+            f"regex = {json.dumps(term_regex(t), ensure_ascii=False)}",
         ]
-    return "\n".join(lines)
+    return "\n".join(lines) + "\n"
 
 
 _GITLEAKS_MODERN: bool | None = None
+_GITLEAKS_IGNORE_ALLOW: bool = False
 
 
-def gitleaks_scan(repo_dir: Path, cfg: Path, name: str) -> list[dict]:
-    global _GITLEAKS_MODERN
+def _probe_gitleaks() -> None:
+    global _GITLEAKS_MODERN, _GITLEAKS_IGNORE_ALLOW
+    help_text = subprocess.run(["gitleaks", "git", "--help"], capture_output=True,
+                               encoding="utf-8", errors="replace")
+    _GITLEAKS_MODERN = help_text.returncode == 0
+    _GITLEAKS_IGNORE_ALLOW = "--ignore-gitleaks-allow" in (help_text.stdout + help_text.stderr)
+
+
+def gitleaks_scan(repo_dir: Path, cfg: Path | str, name: str) -> list[dict]:
     if _GITLEAKS_MODERN is None:
-        _GITLEAKS_MODERN = subprocess.run(
-            ["gitleaks", "git", "--help"], capture_output=True).returncode == 0
+        _probe_gitleaks()
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "__", name)
-    out = WORK / f"{safe_name}.gitleaks.json"
+    out = WORK / f"{safe_name}.{Path(cfg).stem}.gitleaks.json"
     out.unlink(missing_ok=True)
     flags = ["-c", cfg, "--report-format", "json", "--report-path", out,
              "--exit-code", "0", "--log-level", "error"]
+    source = repo_dir
+    if Path(cfg).name != SECRETS_CONFIG_NAME:
+        # A repo may mark its own false positives among the secret rules, but nothing in it may
+        # hide your terms: scanning <clone>/.git leaves out a committed .gitleaksignore.
+        if _GITLEAKS_IGNORE_ALLOW:
+            flags.append("--ignore-gitleaks-allow")
+        if (repo_dir / ".git").is_dir():
+            source = repo_dir / ".git"
     if _GITLEAKS_MODERN:
-        cmd = ["gitleaks", "git", *flags, repo_dir]
+        cmd = ["gitleaks", "git", *flags, source]
     else:
-        cmd = ["gitleaks", "detect", "-s", repo_dir, *flags]
+        cmd = ["gitleaks", "detect", "-s", source, *flags]
     try:
         previous_umask = os.umask(0o077)
         try:
-            run(cmd)
+            run(cmd, cwd=WORK, timeout=LONG_TIMEOUT)
         finally:
             os.umask(previous_umask)
         if not out.exists():
@@ -344,7 +419,7 @@ def split_gitleaks(findings: list[dict], terms: list[str], regions=()):
     return secrets, watch, national_ids
 
 
-def list_repos(args) -> tuple[list[dict], bool]:
+def list_repos(args, notes: list[str] | None = None) -> tuple[list[dict], bool]:
     cmd = ["gh", "repo", "list"] + ([args.owner] if args.owner else []) + [
         "--limit", "1000", "--json",
         "name,nameWithOwner,isPrivate,isFork,isArchived,diskUsage,defaultBranchRef,hasWikiEnabled"]
@@ -357,6 +432,8 @@ def list_repos(args) -> tuple[list[dict], bool]:
     out, skipped_forks = [], 0
     for r in repos:
         if r.get("nameWithOwner", "").lower() == self_repo.lower():
+            if notes is not None:
+                notes.append(f"{r['nameWithOwner']} (this tool's own checkout) is never scanned")
             continue
         if wanted is not None and r["name"].lower() not in wanted:
             continue
@@ -366,6 +443,9 @@ def list_repos(args) -> tuple[list[dict], bool]:
         out.append(r)
     if skipped_forks:
         print(f"  (skipping {skipped_forks} forks — use --include-forks to include them)")
+        if notes is not None:
+            notes.append(f"{skipped_forks} forks were skipped (use --include-forks); anything you "
+                         "committed there is not covered")
     return out, truncated
 
 
@@ -376,20 +456,31 @@ def repo_storage_name(repo: dict) -> str:
     return f"{readable}-{digest}"
 
 
-def fetch_pull_refs(d: Path) -> None:
+# The gh token reaches git through a one-shot credential helper, so private repos and secret
+# gists work without `gh auth setup-git` and the token never appears in argv or a stored config.
+GH_CREDENTIAL_HELPER = '!f() { echo username=x-access-token; echo "password=$(gh auth token)"; }; f'
+GIT_GH_AUTH = ["-c", "credential.helper=", "-c", f"credential.helper={GH_CREDENTIAL_HELPER}"]
+
+
+def fetch_pull_refs(d: Path) -> str:
     """Fetch PR head refs so commits that live only in refs/pull/*/head (e.g. a
     squash-merged PR whose branch was deleted) are scanned too. Repos without pull
-    requests match nothing; any failure is ignored so the main scan still runs.
+    requests match nothing. Returns "" on success, else why the fetch failed, so the
+    caller can report the scan as incomplete instead of clean.
     They are kept under refs/pull/ because a destination inside refs/remotes/origin/
     would let --prune delete remote-tracking branches named pull/<name>."""
-    subprocess.run(
-        ["git", "-C", str(d), "fetch", "origin", "--quiet", "--prune",
+    p = subprocess.run(
+        ["git", *GIT_GH_AUTH, "-C", str(d), "fetch", "origin", "--quiet", "--prune",
          "+refs/pull/*/head:refs/pull/*/head"],
-        capture_output=True,
+        capture_output=True, encoding="utf-8", errors="replace", timeout=900,
     )
+    if p.returncode == 0:
+        return ""
+    return (p.stderr or "git fetch failed").strip().splitlines()[-1][:200]
 
 
-def clone_or_update(repo: dict) -> Path:
+def clone_or_update(repo: dict, notes: list[str] | None = None) -> Path:
+    """Clone or refresh a repo; `notes` collects non-fatal problems that make the scan incomplete."""
     d = WORK / repo_storage_name(repo)
     if d.exists():
         remote = subprocess.run(
@@ -411,14 +502,18 @@ def clone_or_update(repo: dict) -> Path:
                 f"work clone has local changes for {repo['nameWithOwner']}; run --clean"
             )
         ok = subprocess.run(
-            ["git", "-C", str(d), "fetch", "--all", "--prune", "--quiet"],
-            capture_output=True,
+            ["git", *GIT_GH_AUTH, "-C", str(d), "fetch", "--all", "--prune", "--quiet"],
+            capture_output=True, timeout=900,
         ).returncode == 0
         if not ok:
             shutil.rmtree(d)
     if not d.exists():
-        run(["gh", "repo", "clone", repo["nameWithOwner"], d, "--", "--quiet"])
-    fetch_pull_refs(d)
+        run(["gh", "repo", "clone", repo["nameWithOwner"], d, "--", "--quiet"],
+            timeout=LONG_TIMEOUT)
+    pull_error = fetch_pull_refs(d)
+    if pull_error and notes is not None:
+        notes.append(f"pull request refs not fetched, commits only on them were not scanned "
+                     f"({pull_error})")
     dirty = subprocess.run(
         ["git", "-C", str(d), "status", "--porcelain"], capture_output=True, text=True
     )
@@ -450,9 +545,8 @@ def commit_identities(d: Path, terms: list[str]) -> list[dict]:
     idents = Counter(line for line in p.stdout.splitlines() if line.strip())
     hits = []
     for t in terms:
-        tl = t.lower()
         for ident, cnt in idents.items():
-            if tl in ident.lower():
+            if term_in(t, ident):
                 hits.append({"term": t, "identity": ident, "commits": cnt})
     return hits
 
@@ -463,35 +557,84 @@ def history_path_hits(d: Path, terms: list[str]) -> list[dict]:
              "--format="])
     paths = {line for line in p.stdout.splitlines() if line.strip()}
     return [{"term": t, "path": x}
-            for t in terms for x in sorted(paths) if t.lower() in x.lower()]
+            for t in terms for x in sorted(paths) if term_in(t, x)]
+
+
+def sniff_encoding(head: bytes) -> str | None:
+    """Encoding of a file from its first bytes: utf-8, a UTF-16 variant, "lfs" for a Git LFS
+    pointer, or None for binary. UTF-16 text is full of NUL bytes and would otherwise count as binary."""
+    if head.startswith(b"version https://git-lfs.github.com/spec/"):
+        return "lfs"
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16"
+    if b"\0" not in head:
+        return "utf-8"
+    half = len(head) // 2
+    if half < 8:
+        return None
+    even, odd = head[0::2].count(0), head[1::2].count(0)
+    if odd >= 0.8 * half and even <= 0.05 * half:
+        return "utf-16-le"
+    if even >= 0.8 * half and odd <= 0.05 * half:
+        return "utf-16-be"
+    return None
 
 
 def iter_text_files(d: Path, stats: dict):
+    """Yield (path, encoding) for every readable text file; count what is left out."""
     def walk_error(_error):
         stats["file_errors"] += 1
 
     for root, dirs, files in os.walk(d, onerror=walk_error):
+        pruned = [x for x in dirs if x in SKIP_DIRS]
+        stats["skipped_dirs"] += sum(1 for x in pruned if x != ".git")
         dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
         for fn in files:
             path = Path(root) / fn
             try:
                 if path.is_symlink() or not path.is_file():
                     continue
-                if path.stat().st_size > MAX_FILE_BYTES:
+                if path.stat().st_size > MAX_CHUNKED_FILE_BYTES:
                     stats["skipped_big"] += 1
                     continue
                 with path.open("rb") as fh:
-                    if b"\0" in fh.read(8192):
-                        stats["skipped_binary"] += 1
-                        continue
+                    encoding = sniff_encoding(fh.read(8192))
             except OSError:
                 stats["file_errors"] += 1
                 continue
-            yield path
+            if encoding == "lfs":
+                stats["skipped_lfs"] += 1
+            elif encoding is None:
+                stats["skipped_binary"] += 1
+            else:
+                yield path, encoding
 
 
-def fast_scan(text: str, rel: str, add, region: str = "NO", regions=()):
-    line = make_line_lookup(text)
+def text_chunks(text: str):
+    """Split a big text into pieces of at most MAX_FILE_BYTES characters, as (first line
+    offset, piece). A hard cut inside a very long line overlaps the next piece."""
+    start, line0 = 0, 0
+    while start < len(text):
+        end = min(start + MAX_FILE_BYTES, len(text))
+        overlap = 0
+        if end < len(text):
+            newline = text.rfind("\n", start, end)
+            if newline > start:
+                end = newline + 1
+            else:
+                overlap = 512
+        piece = text[start:end]
+        yield line0, piece
+        line0 += piece.count("\n")
+        start = end - overlap if end < len(text) else end
+
+
+def fast_scan(text: str, rel: str, add, region: str = "NO", regions=(), line_offset: int = 0):
+    lookup = make_line_lookup(text)
+
+    def line(pos: int) -> int:
+        return lookup(pos) + line_offset
+
     for m in EMAIL_RE.finditer(text):
         if email_ok(m.group(0)):
             add("EMAIL_ADDRESS", m.group(0), rel, line(m.start()))
@@ -499,8 +642,9 @@ def fast_scan(text: str, rel: str, add, region: str = "NO", regions=()):
         add("NATIONAL_ID", hit.value, rel, line(hit.start),
             country=hit.country, type=hit.type)
     for m in CC_RE.finditer(text):
-        v = m.group(0)
-        if luhn_ok(v) and len(set(v)) > 1:
+        v = m.group(1)
+        digits = re.sub(r"\D", "", v)
+        if luhn_ok(digits) and len(set(digits)) > 1:
             add("CREDIT_CARD", v, rel, line(m.start()))
     for m in IP_RE.finditer(text):
         try:
@@ -570,25 +714,27 @@ def empty_result(repo: dict) -> dict:
         "public": not repo.get("isPrivate", True),
         "fork": repo.get("isFork", False), "archived": repo.get("isArchived", False),
         "error": None, "secrets": [], "watchlist_history": [], "national_id_history": [],
-        "pii": [], "identities": [], "path_hits": [], "exif": [],
-        "releases": [], "actions": [], "deep_errors": [],
+        "pii": [], "identities": [], "path_hits": [], "messages": [], "exif": [],
+        "releases": [], "issues": [], "actions": [], "deep_errors": [],
         "stats": {"files_scanned": 0, "ner_files": 0, "ner_skipped": 0,
                   "ner_truncated": 0,
                   "ner_errors": 0, "file_errors": 0,
-                  "skipped_big": 0, "skipped_binary": 0},
+                  "skipped_big": 0, "skipped_binary": 0, "skipped_lfs": 0,
+                  "skipped_dirs": 0, "submodules": 0},
     }
 
 
-def scan_repo(repo: dict, cfg: Path, terms: list[str], analyzer, region: str = "NO",
+def scan_repo(repo: dict, cfg: ConfigPaths, terms: list[str], analyzer, region: str = "NO",
               regions=(), exif: bool = False) -> dict:
     res = empty_result(repo)
     if repo.get("diskUsage", 0) > HUGE_REPO_KB:
         res["error"] = f"skipped: repo is {repo['diskUsage'] // 1024} MB (> {HUGE_REPO_KB // 1024} MB)"
         return res
-    return scan_tree(clone_or_update(repo), res, cfg, terms, analyzer, region, regions, exif=exif)
+    d = clone_or_update(repo, res["deep_errors"])
+    return scan_tree(d, res, cfg, terms, analyzer, region, regions, exif=exif)
 
 
-def scan_tree(d: Path, res: dict, cfg, terms: list[str], analyzer, region: str = "NO",
+def scan_tree(d: Path, res: dict, cfg: ConfigPaths, terms: list[str], analyzer, region: str = "NO",
               regions=(), use_gitleaks: bool = True, exif: bool = False) -> dict:
     """Scan an already-present clone `d` into `res`."""
     stats = res["stats"]
@@ -599,13 +745,16 @@ def scan_tree(d: Path, res: dict, cfg, terms: list[str], analyzer, region: str =
             res["deep_errors"].append(f"exif: {type(e).__name__}: {e}")
     if has_commits(d):
         if use_gitleaks:
-            secrets, watch, id_hist = split_gitleaks(
-                gitleaks_scan(d, cfg, res["repo"]), terms, list(regions))
+            configs = [cfg] if isinstance(cfg, (str, Path)) else list(cfg or [])
+            findings = [f for c in configs for f in gitleaks_scan(d, c, res["repo"])]
+            secrets, watch, id_hist = split_gitleaks(findings, terms, list(regions))
             res["secrets"], res["watchlist_history"], res["national_id_history"] = (
                 secrets, watch, id_hist)
         if terms:
             res["identities"] = commit_identities(d, terms)
             res["path_hits"] = history_path_hits(d, terms)
+        res["messages"] = history_message_hits(d, terms, region, regions)
+        stats["submodules"] = count_submodules(d)
 
     pii, seen = [], set()
 
@@ -619,15 +768,23 @@ def scan_tree(d: Path, res: dict, cfg, terms: list[str], analyzer, region: str =
             item.update(extra)
             pii.append(item)
 
-    for path in iter_text_files(d, stats):
+    for path, encoding in iter_text_files(d, stats):
         rel = str(path.relative_to(d))
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
+            text = path.read_text(encoding=encoding, errors="replace")
         except OSError:
             stats["file_errors"] += 1
             continue
         stats["files_scanned"] += 1
-        fast_scan(text, rel, add, region, regions)
+        for line_offset, piece in text_chunks(text):
+            fast_scan(piece, rel, add, region, regions, line_offset)
+        if encoding.startswith("utf-16"):
+            # gitleaks reads UTF-16 as binary, so the watchlist is matched here instead.
+            lookup = make_line_lookup(text)
+            for t in terms:
+                m = _term_compiled(t).search(text)
+                if m:
+                    add("WATCHLIST", t, rel, lookup(m.start()))
         if analyzer and path.suffix.lower() in PROSE_EXT:
             if stats["ner_files"] >= MAX_NER_FILES:
                 stats["ner_skipped"] += 1
@@ -644,6 +801,13 @@ def scan_tree(d: Path, res: dict, cfg, terms: list[str], analyzer, region: str =
     return res
 
 
+def count_submodules(d: Path) -> int:
+    """Submodules are separate repos that are not cloned or scanned; count them to say so."""
+    p = subprocess.run(["git", "-C", str(d), "ls-files", "--stage"], capture_output=True,
+                       encoding="utf-8", errors="replace")
+    return sum(1 for line in p.stdout.splitlines() if line.startswith("160000 "))
+
+
 def scan_error_count(res: dict) -> int:
     return (len(res.get("deep_errors", []))
             + res.get("stats", {}).get("ner_errors", 0)
@@ -655,18 +819,22 @@ def oneline(res: dict) -> str:
         return f"⚠ {res['error']}"
     check_errors = scan_error_count(res)
     incomplete = f", {check_errors} check error(s)" if check_errors else ""
+    gaps = f" (not fully read: {len(coverage_gaps(res))} limit(s), see report)" \
+        if coverage_gaps(res) else ""
     if finding_count(res) == 0:
-        return f"{'⚠ incomplete' if incomplete else '✓ clean'}{incomplete}"
+        return f"{'⚠ incomplete' if incomplete else '✓ clean'}{incomplete}{gaps}"
     extra_counts = [
         ("exif", len(res.get("exif", []))),
         ("releases", len(res.get("releases", []))),
+        ("issues", len(res.get("issues", []))),
+        ("messages", len(res.get("messages", []))),
         ("actions", len(res.get("actions", []))),
     ]
     extras = "".join(f", {count} {label}" for label, count in extra_counts if count)
     return (f"❗ {len(res['secrets'])} secrets, {len(res['watchlist_history'])} watchlist, "
             f"{len(res['national_id_history'])} nat.ID, {len(res['pii'])} PII, "
             f"{len(res['identities'])} identities, {len(res['path_hits'])} paths"
-            + extras + incomplete)
+            + extras + incomplete + gaps)
 
 
 def list_collaborator_repos() -> list[dict]:
@@ -720,17 +888,14 @@ def check_forks(repos: list[dict]) -> list[dict]:
 def _clone_gist(gist_id: str, pull_url: str | None) -> Path | None:
     """Clone a gist's full git history (public or secret) under WORK; None on failure.
 
-    The gh token is supplied through a one-shot credential helper so secret gists
-    clone without the token landing in argv or the clone's stored config.
+    Secret gists need the token, which GIT_GH_AUTH supplies.
     """
     url = pull_url or f"https://gist.github.com/{gist_id}.git"
     dest = WORK / f"gist-{re.sub(r'[^A-Za-z0-9._-]+', '__', gist_id)}"
     shutil.rmtree(dest, ignore_errors=True)
-    helper = '!f() { echo username=x-access-token; echo "password=$(gh auth token)"; }; f'
     done = subprocess.run(
-        ["git", "-c", "credential.helper=", "-c", f"credential.helper={helper}",
-         "clone", "--quiet", url, str(dest)],
-        capture_output=True, text=True,
+        ["git", *GIT_GH_AUTH, "clone", "--quiet", url, str(dest)],
+        capture_output=True, text=True, timeout=LONG_TIMEOUT,
     )
     if done.returncode != 0:
         shutil.rmtree(dest, ignore_errors=True)
@@ -758,11 +923,17 @@ def _gist_hits_from_result(res: dict) -> list[dict]:
         hits.append({"entity": "identity", "value": h.get("identity", "")})
     for h in res["path_hits"]:
         hits.append({"entity": "path", "value": h.get("path", "")})
+    for h in res["messages"]:
+        hits.append({"entity": h["entity"], "value": h["value"], "where": h["where"]})
     return hits
 
 
-def scan_gists(terms: list[str], region: str, regions, cfg: Path, analyzer) -> list[dict]:
-    """Scan your gists (public + secret) over their full git history, like repos."""
+def scan_gists(terms: list[str], region: str, regions, cfg, analyzer,
+               errors: list[str] | None = None) -> list[dict]:
+    """Scan your gists (public + secret) over their full git history, like repos.
+
+    Problems with a single gist go to `errors` and the remaining gists are still scanned."""
+    errors = errors if errors is not None else []
     p = run(["gh", "api", "--paginate", "/gists",
              "--jq", ".[] | {id, public, desc: .description, pull: .git_pull_url}"])
     findings = []
@@ -773,31 +944,34 @@ def scan_gists(terms: list[str], region: str, regions, cfg: Path, analyzer) -> l
             g = json.loads(line)
         except json.JSONDecodeError as e:
             raise RuntimeError("GitHub returned invalid gist JSON") from e
-        hits: list[dict] = []
-        d = _clone_gist(g["id"], g.get("pull"))
-        if d is not None:
-            try:
-                res = empty_result({"name": g["id"], "isPrivate": not g.get("public", False)})
-                scan_tree(d, res, cfg, terms, analyzer, region, regions)
-                hits = _gist_hits_from_result(res)
-            finally:
-                shutil.rmtree(d, ignore_errors=True)
-        else:
-            # Clone failed (e.g. auth) — fall back to the current revision via the API.
-            content = run(
-                ["gh", "api", f"/gists/{g['id']}", "--jq", ".files[].content"]
-            ).stdout
-            fast_scan(content, f"gist:{g['id']}",
-                      lambda e, v, rel, ln, s=None, **x: hits.append({"entity": e, "value": v, **x}),
-                      region, regions)
-            low = content.lower()
-            for t in terms:
-                if t.lower() in low:
-                    hits.append({"entity": "watchlist", "value": t})
+        gid = g["id"]
+        hits = _text_hits(g.get("desc") or "", "description", terms, region, regions)
+        try:
+            hits.extend(_scan_one_gist(g, terms, region, regions, cfg, analyzer, errors))
+        except Exception as e:
+            errors.append(f"gist {gid}: {type(e).__name__}: {e}")
         if hits:
-            findings.append({"id": g["id"], "public": g.get("public"),
+            findings.append({"id": gid, "public": g.get("public"),
                              "desc": g.get("desc"), "hits": hits})
     return findings
+
+
+def _scan_one_gist(g: dict, terms, region, regions, cfg, analyzer, errors) -> list[dict]:
+    gid = g["id"]
+    d = _clone_gist(gid, g.get("pull"))
+    if d is not None:
+        try:
+            res = empty_result({"name": gid, "isPrivate": not g.get("public", False)})
+            scan_tree(d, res, cfg, terms, analyzer, region, regions)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        if scan_error_count(res):
+            errors.append(f"gist {gid}: {scan_error_count(res)} check error(s) while scanning")
+        return _gist_hits_from_result(res)
+    errors.append(f"gist {gid}: clone failed, only its current revision was checked "
+                  "(no history, no secret scan)")
+    content = run(["gh", "api", f"/gists/{gid}", "--jq", ".files[].content"]).stdout
+    return _text_hits(content, f"gist:{gid}", terms, region, regions)
 
 
 def _parse_search_lines(text: str):
@@ -816,10 +990,11 @@ def _parse_search_lines(text: str):
 
 def _gh_search(endpoint: str, q: str, item_jq: str, cap: int = 60):
     """One search call → (total_count, up to `cap` items); total is -1 on error."""
+    # The query goes in on stdin (-F q=@-) so the watchlist term is not visible in `ps`.
     p = subprocess.run(
-        ["gh", "api", "-X", "GET", endpoint, "-f", f"q={q}", "-f", "per_page=100",
+        ["gh", "api", "-X", "GET", endpoint, "-F", "q=@-", "-f", "per_page=100",
          "--jq", f'"TOTAL " + (.total_count | tostring), (.items[]? | {item_jq})'],
-        capture_output=True, encoding="utf-8", errors="replace")
+        input=q, capture_output=True, encoding="utf-8", errors="replace", timeout=120)
     if p.returncode != 0:
         return -1, []
     if not any(line.startswith("TOTAL ") for line in p.stdout.splitlines()):
@@ -834,12 +1009,13 @@ def search_github(terms: list[str], user: str) -> list[dict]:
     forked sources are missed — this complements, not replaces, the clone scan."""
     out = []
     for t in terms:
-        ct, code = _gh_search("/search/code", f'"{t}"',
+        quoted = '"' + t.replace('"', " ") + '"'
+        ct, code = _gh_search("/search/code", quoted,
                               '.repository.full_name + " :: " + .path')
-        q = f"author-email:{t}" if "@" in t else f'"{t}"'
+        q = f"author-email:{t}" if "@" in t else quoted
         mt, com = _gh_search("/search/commits", q,
                              '.repository.full_name + " :: " + .sha[0:7]')
-        it, iss = _gh_search("/search/issues", f'"{t}"', ".html_url")
+        it, iss = _gh_search("/search/issues", quoted, ".html_url")
         out.append({"term": t, "code": code, "code_total": max(0, ct),
                     "commits": com, "commits_total": max(0, mt),
                     "issues": iss, "issues_total": max(0, it),
@@ -853,9 +1029,9 @@ def _exif_meta_hits(meta: dict, rel: str, terms: list[str]) -> list[dict]:
     if any(meta.get(g) is not None for g in GPS_FIELDS):
         hits.append({"file": rel, "field": "GPS",
                      "value": f"{meta.get('GPSLatitude')},{meta.get('GPSLongitude')}"})
-    blob = " ".join(str(v) for v in meta.values()).lower()
+    blob = " ".join(str(v) for v in meta.values())
     for t in terms:
-        if t.lower() in blob:
+        if term_in(t, blob):
             hits.append({"file": rel, "field": "watchlist", "value": t})
     return hits
 
@@ -897,8 +1073,13 @@ def scan_wiki(repo, cfg, terms, analyzer, region, regions, exif):
     d = WORK / f"{repo_storage_name(repo)}.wiki"
     shutil.rmtree(d, ignore_errors=True)
     url = f"https://github.com/{repo['nameWithOwner']}.wiki.git"
-    if subprocess.run(["git", "clone", "--quiet", url, str(d)],
-                      capture_output=True).returncode != 0:
+    cloned = subprocess.run(["git", *GIT_GH_AUTH, "clone", "--quiet", url, str(d)],
+                            capture_output=True, encoding="utf-8", errors="replace",
+                            timeout=LONG_TIMEOUT)
+    if cloned.returncode != 0:
+        shutil.rmtree(d, ignore_errors=True)
+        if "not found" in (cloned.stderr or "").lower():
+            return None  # the wiki is enabled but has no pages yet, so no .wiki.git exists
         raise RuntimeError("could not clone the enabled wiki")
     res = empty_result({"name": f"{repo['name']} (wiki)", "nameWithOwner": repo["nameWithOwner"],
                         "isPrivate": repo.get("isPrivate", True), "isFork": False,
@@ -906,30 +1087,98 @@ def scan_wiki(repo, cfg, terms, analyzer, region, regions, exif):
     return scan_tree(d, res, cfg, terms, analyzer, region, regions, exif=exif)
 
 
+def _text_hits(text: str, loc: str, terms: list[str], region: str, regions,
+               skip: tuple[str, ...] = ()) -> list[dict]:
+    """Watchlist and PII hits in one piece of text from outside the git tree."""
+    hits: list[dict] = []
+
+    def add(entity, value, _rel, _line, _score=None, **extra):
+        if entity not in skip:
+            hits.append({"entity": entity, "value": value, "where": loc, **extra})
+
+    fast_scan(text, loc, add, region, regions)
+    hits.extend({"entity": "watchlist", "value": t, "where": loc}
+                for t in terms if term_in(t, text))
+    return hits
+
+
+def _api_jsonl(endpoint: str, jq: str) -> list[dict]:
+    p = run(["gh", "api", "--paginate", endpoint, "--jq", jq])
+    items = []
+    for line in p.stdout.splitlines():
+        if line.strip():
+            try:
+                items.append(json.loads(line))
+            except json.JSONDecodeError as e:
+                raise RuntimeError(f"GitHub returned invalid JSON for {endpoint.split('?')[0]}") from e
+    return items
+
+
 def scan_releases(repo, terms, region, regions) -> list[dict]:
     """Scan release names and notes (body) for watchlist terms and PII."""
-    p = run(["gh", "api", "--paginate",
-             f"/repos/{repo['nameWithOwner']}/releases?per_page=100",
-             "--jq", ".[] | {tag: .tag_name, name, body}"])
     hits = []
-    for line in p.stdout.splitlines():
-        if not line.strip():
-            continue
-        try:
-            rel = json.loads(line)
-        except json.JSONDecodeError as e:
-            raise RuntimeError("GitHub returned invalid release JSON") from e
+    for rel in _api_jsonl(f"/repos/{repo['nameWithOwner']}/releases?per_page=100",
+                          ".[] | {tag: .tag_name, name, body}"):
         text = f"{rel.get('name') or ''}\n{rel.get('body') or ''}"
-        loc = f"release:{rel.get('tag', '?')}"
-        fast_scan(text, loc,
-                  lambda e, v, r, ln, s=None, **x: hits.append(
-                      {"entity": e, "value": v, "where": loc, **x}),
-                  region, regions)
-        low = text.lower()
-        for t in terms:
-            if t.lower() in low:
-                hits.append({"entity": "watchlist", "value": t, "where": loc})
+        hits.extend(_text_hits(text, f"release:{rel.get('tag', '?')}", terms, region, regions))
     return hits
+
+
+def scan_issues(repo, terms, region, regions) -> list[dict]:
+    """Issues, pull requests and their comments: none of it is in the git history."""
+    base = f"/repos/{repo['nameWithOwner']}"
+    sources = [
+        ("issue", f"{base}/issues?state=all&per_page=100",
+         '.[] | {id: .number, text: ((.title // "") + "\n" + (.body // ""))}'),
+        ("comment", f"{base}/issues/comments?per_page=100",
+         '.[] | {id: (.issue_url | split("/") | last), text: (.body // "")}'),
+        ("review comment", f"{base}/pulls/comments?per_page=100",
+         '.[] | {id: (.pull_request_url | split("/") | last), text: (.body // "")}'),
+        ("commit comment", f"{base}/comments?per_page=100",
+         '.[] | {id: .commit_id[0:7], text: (.body // "")}'),
+    ]
+    hits = []
+    for kind, endpoint, jq in sources:
+        try:
+            items = _api_jsonl(endpoint, jq)
+        except RuntimeError as e:
+            if "HTTP 410" in str(e):
+                continue  # issues are switched off for this repo
+            raise
+        for item in items:
+            loc = f"{kind} #{item.get('id', '?')}"
+            hits.extend(_text_hits(item.get("text") or "", loc, terms, region, regions))
+    return hits
+
+
+def history_message_hits(d: Path, terms: list[str], region: str, regions) -> list[dict]:
+    """Watchlist terms and national IDs, cards and phone numbers in commit messages and
+    annotated-tag messages; gitleaks only reads diffs. Emails and IPs are left out here
+    because trailers such as Co-authored-by make them pure noise."""
+    skip = ("EMAIL_ADDRESS", "IP_ADDRESS")
+    hits: list[dict] = []
+    log = run(["git", "-C", d, "log", "--all", "--format=%H%x1f%B%x1e"])
+    for record in log.stdout.split("\x1e"):
+        sha, _, body = record.lstrip("\n").partition("\x1f")
+        if body.strip():
+            hits.extend(_text_hits(body, f"commit {sha[:7]}", terms, region, regions, skip))
+    tags = run(["git", "-C", d, "for-each-ref", "refs/tags", "--format="
+                "%(objecttype)%1f%(refname:short)%1f%(taggername) %(taggeremail)%1f"
+                "%(contents)%1e"])
+    for record in tags.stdout.split("\x1e"):
+        kind, _, rest = record.lstrip("\n").partition("\x1f")
+        if kind != "tag":
+            continue  # a lightweight tag has no message of its own
+        name, _, rest = rest.partition("\x1f")
+        tagger, _, body = rest.partition("\x1f")
+        hits.extend(_text_hits(f"{tagger}\n{body}", f"tag {name}", terms, region, regions, skip))
+    seen, unique = set(), []
+    for h in hits:
+        key = (h["entity"], h["value"], h["where"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(h)
+    return unique
 
 
 def scan_actions(repo, terms, max_runs: int = 5) -> list[dict]:
@@ -968,13 +1217,13 @@ def scan_actions(repo, terms, max_runs: int = 5) -> list[dict]:
                         f"Actions log {info.filename} in run {rid} exceeds the 20 MB safety limit"
                     )
                 try:
-                    low = zf.read(info).decode("utf-8", "replace").lower()
+                    log_text = zf.read(info).decode("utf-8", "replace")
                 except (OSError, RuntimeError, zipfile.BadZipFile) as e:
                     raise RuntimeError(
                         f"could not read Actions log {info.filename} in run {rid}"
                     ) from e
                 for t in terms:
-                    if t.lower() in low:
+                    if term_in(t, log_text):
                         hits.append({"run": rid, "file": info.filename, "term": t})
     return hits
 
@@ -1021,7 +1270,7 @@ def selftest():
 
     # gitleaks config generation
     cfg = gitleaks_config_text(["ola@x.no", "Ola Nordmann"], ["NO"])
-    assert "useDefault = true" in cfg
+    assert "useDefault" not in cfg and "useDefault = true" in SECRETS_CONFIG_TEXT
     assert 'id = "watchlist-1"' in cfg
     assert 'id = "national-id-NO"' in cfg
 
@@ -1137,6 +1386,8 @@ def main():
                     help="GitHub-wide search (code/commits/issues) for your watchlist terms")
     ap.add_argument("--wiki", action="store_true", help="scan your repos' wikis")
     ap.add_argument("--releases", action="store_true", help="scan release notes")
+    ap.add_argument("--issues", action="store_true",
+                    help="scan issues, pull requests and their comments")
     ap.add_argument("--actions", action="store_true",
                     help="grep recent Actions run logs for watchlist terms (slow)")
     ap.add_argument("--deep", action="store_true",
@@ -1148,7 +1399,7 @@ def main():
     if args.deep:
         args.collaborator = args.gists = args.profile = True
         args.forks = args.exif = args.search = True
-        args.wiki = args.releases = args.actions = True
+        args.wiki = args.releases = args.actions = args.issues = True
 
     if args.selftest:
         selftest()
@@ -1209,13 +1460,17 @@ def main():
         print(f"· national-ID checks: {labels}")
     else:
         print("· national-ID checks: off")
-    cfg = WORK / "gitleaks.toml"
-    write_private_text(cfg, gitleaks_config_text(terms, regions))
+    cfg = [WORK / SECRETS_CONFIG_NAME]
+    write_private_text(cfg[0], SECRETS_CONFIG_TEXT)
+    if terms or regions:
+        cfg.append(WORK / "gitleaks-personal.toml")
+        write_private_text(cfg[1], gitleaks_config_text(terms, regions))
 
     presidio_requested = not args.no_presidio
     analyzer = None if args.no_presidio else build_presidio(args.region.upper())
     user = run(["gh", "api", "user", "--jq", ".login"]).stdout.strip()
-    repos, repo_listing_truncated = list_repos(args)
+    coverage_notes: list[str] = []
+    repos, repo_listing_truncated = list_repos(args, coverage_notes)
     external_errors = []
     if repo_listing_truncated:
         external_errors.append("repo listing reached the 1000-repository limit")
@@ -1232,7 +1487,7 @@ def main():
     if args.exif and not shutil.which("exiftool"):
         print("⚠ --exif requested but exiftool not found — binary metadata NOT checked "
               f"(install: {install_hint('exiftool')}).")
-    if args.wiki or args.releases or args.actions or args.search:
+    if args.wiki or args.releases or args.issues or args.actions or args.search:
         print("· deep checks on — this can take several minutes and many API calls.")
 
     print(f"Scanning {len(repos)} repos for {user} "
@@ -1256,6 +1511,11 @@ def main():
                         )
                     except Exception as e:
                         res["deep_errors"].append(f"releases: {type(e).__name__}: {e}")
+                if args.issues:
+                    try:
+                        res["issues"] = scan_issues(r, terms, args.region.upper(), regions)
+                    except Exception as e:
+                        res["deep_errors"].append(f"issues: {type(e).__name__}: {e}")
                 if args.actions:
                     try:
                         res["actions"] = scan_actions(r, terms)
@@ -1294,7 +1554,7 @@ def main():
             if args.gists:
                 try:
                     extras["gists"] = scan_gists(
-                        terms, args.region.upper(), regions, cfg, analyzer)
+                        terms, args.region.upper(), regions, cfg, analyzer, extras["errors"])
                 except Exception as e:
                     extras["errors"].append(f"gists: {type(e).__name__}: {e}")
             if args.forks:
@@ -1320,7 +1580,7 @@ def main():
                       or (id_spec != "none" and not national_id.available()))
     meta = {"when": datetime.now().strftime("%Y-%m-%d %H:%M"), "user": user,
             "terms": len(terms), "presidio": analyzer is not None,
-            "incomplete": incomplete}
+            "incomplete": incomplete, "notes": coverage_notes}
     md_path = write_reports(results, meta, args.raw, extras)
 
     print(f"\n{'Interrupted' if interrupted else 'Done'}: {len(results)} repos, "

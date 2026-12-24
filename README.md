@@ -13,7 +13,7 @@ It looks for:
 - **Your own identifiers** (name, email, phone, address — from `personal.txt`) across the whole history
 - **National ID numbers** for the selected regions (checksum-validated via python-stdnum), in history and files
 - **General PII** in current files (names, locations, emails, phones, cards, IBAN, public IPs) — Presidio
-- **Commit identities** (author/committer) and **file paths** matching your identifiers
+- **Commit identities** (author/committer), **file paths** and **commit and tag messages** matching your identifiers (messages are also checked for national IDs, cards and phone numbers)
 - **Beyond your own repos** (with `--deep`): repos you collaborate on, your public profile, gists, forks of your repos, EXIF/GPS in committed images, and a GitHub-wide search for your identifiers in *other people's* repos
 
 Nothing leaves your machine except requests and clones sent to GitHub, plus
@@ -76,10 +76,15 @@ chmod 600 personal.txt
 ```
 </details>
 
-Edit `personal.txt` with the identifiers you care about (emails, phone numbers
-in a few formats, addresses, old usernames). It is **gitignored** and the tool
-refuses to run if it ever becomes git-tracked. Its terms stay local unless you
-explicitly enable `--search` or `--deep`.
+Edit `personal.txt` with the identifiers you care about (emails, phone numbers,
+addresses, old usernames). Terms are literal text, matched case-insensitively
+with any run of whitespace and either Unicode form of letters like å. A term
+that is a phone number or a date (7 or more digits) also matches with any spaces,
+dots, dashes, slashes or brackets between the digits. Write a phone number without
+the country code to find it with and without one (`+4790000000`, `90000000`); with
+`+47` in the term, only numbers with `+47` or `0047` match. The file is
+**gitignored** and the tool refuses to run if it ever becomes git-tracked. Its
+terms stay local unless you explicitly enable `--search` or `--deep`.
 
 > Runs natively on Python 3.11–3.14 on macOS, Linux and Windows. `setup.ps1`
 > creates the Windows virtual environment and restricts `personal.txt` to the
@@ -124,12 +129,13 @@ rest of your GitHub doxxing surface:
 .venv/bin/python sweep.py --search         # GitHub-wide search (code/commits/issues) in OTHERS' repos
 .venv/bin/python sweep.py --wiki           # your repos' wikis (separate .wiki.git repos)
 .venv/bin/python sweep.py --releases       # release names + notes
+.venv/bin/python sweep.py --issues         # issues, pull requests and their comments
 .venv/bin/python sweep.py --actions        # recent Actions run logs (watchlist terms; slow)
 .venv/bin/python sweep.py --deep           # all of the above at once
 ```
 
 `--search` is **best-effort** and sends every term in `personal.txt` to GitHub's
-Search API. GitHub only indexes default branches of non-archived public repos,
+Search API (on standard input, so the terms are not visible in the process list). GitHub only indexes default branches of non-archived public repos,
 so it can miss things — it complements, not replaces, the clone scan of your
 own repos.
 
@@ -201,17 +207,49 @@ signed or annotated `vX.Y.Z` tag. The release workflow verifies the tag/version
 pair, rebuilds and tests the wheel, generates release notes from Git history,
 and publishes it to GitHub Releases. It does not publish to PyPI.
 
+## What is and is not scanned
+
+Always, for every repo you can reach: all branches, tags, pull request refs and
+deleted files, through gitleaks over the whole history (secrets, your watchlist
+terms, national IDs), plus commit identities, file paths, commit and tag messages.
+For your own terms and national IDs, gitleaks' default allowlist, `gitleaks:allow`
+comments and a committed `.gitleaksignore` are switched off; for secrets they still
+count, so known false positives stay quiet. The current default-branch files also
+get the email, phone, card, IP and national-ID regexes and, unless
+`--no-presidio`, name and location NER.
+
+Not scanned, and listed under "Coverage" in every report:
+
+- Binary and compressed files (images, PDFs, Office files, archives): only their
+  paths are checked, and with `--exif` their metadata. Text that git stores as
+  binary (UTF-16) is read in the current files but not in history.
+- Git LFS content (only the pointer file), submodules (scan those repos
+  separately), and repositories inside organisations unless you pass `--owner ORG`.
+- Forks of other people's repos (unless `--include-forks`), and this tool's own
+  checkout.
+- Issues, pull requests, comments, wikis, releases, Actions logs, gists and forks
+  unless the matching flag is given (`--deep` turns on all of them). Discussions,
+  project boards and repository settings are never read.
+- Text files over 32 MB, and directories named like `node_modules`, `vendor`,
+  `dist`, `build` or `target` in the file scan (their history is still covered).
+
+If a clone, fetch or API call fails, the repo or check is reported as an error
+and the run exits `2`; it is never reported as clean.
+
 ## Known limitations
 
 - Phone numbers without `+`/separators in code files are not reported (too much
   noise from dates) — put your number in `personal.txt` and it's caught everywhere
-- NER runs on at most 400 prose files per repo; files > 512 KB are skipped (counted in the report)
-- Binary files (PDFs, images) aren't scanned — but their paths are checked against your watchlist
+- NER runs on at most 400 prose files per repo and the first 200,000 characters of
+  each (counted in the report); the regex checks read files up to 32 MB in chunks
 - Presidio uses the English model (`en_core_web_sm`); Norwegian names are caught
   most reliably via `personal.txt`. For better NER, install `en_core_web_lg` into
   the venv and swap the model name in `sweep.py`.
 - National-ID detection is checksum-based (python-stdnum); some countries' IDs
   have weak validation, so verify before acting.
+- Emails and IPs in commit messages are not reported (trailers such as
+  `Co-authored-by` would drown the rest); your watchlist terms, national IDs,
+  cards and phone numbers are.
 
 ## License
 

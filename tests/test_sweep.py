@@ -5,6 +5,8 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
+import unicodedata
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -533,6 +535,390 @@ class SweepRegressionTests(unittest.TestCase):
 
             paths = {hit["path"] for hit in sweep.history_path_hits(clone, ["only"])}
             self.assertEqual(paths, {"branch-only.txt", "pr-only.txt"})
+
+
+SELF_MATCH_TERMS = [
+    "01/02/1990", "01.02.1990", "01-02-1990", "01 02 1990", "1990-02-01",
+    "(022) 33/44 55", "+47 912 34 567", "+47-912-34-567", "912 34 567", "+1 (555) 123-4567",
+    "555.123.4567", "(+47) 91234567",
+    ",leading comma", "trailing dot.", "(brackets)", "-dash-", "'quoted'",
+    "a+b(c)[d]{e}|f^g$h\\i*j?k.l", "C:\\Users\\kari", "50% off #1 & more ~tilde",
+    "Kåre Østby", unicodedata.normalize("NFD", "Kåre Østby"), "Åse Ærø",
+    "kari.ostby+tag@synthetic.invalid", "o'brien@synthetic.invalid",
+    "Storgata 12, 0155 Oslo", "Storgata  12,\t0155 Oslo", "12 Example Street, Apt 4B",
+]
+
+
+class MatchingTests(unittest.TestCase):
+    def test_email_regex_is_linear_on_long_runs_without_an_at_sign(self):
+        for text in ("a" * 300_000, "a@" + "b" * 300_000, "x@" + "b." * 150_000):
+            started = time.monotonic()
+            list(sweep.EMAIL_RE.finditer(text))
+            self.assertLess(time.monotonic() - started, 5)
+
+    def test_email_regex_finds_an_address_after_a_long_word_run(self):
+        found = [m.group(0) for m in sweep.EMAIL_RE.finditer("a" * 70 + ".ola@outlook.com")]
+        self.assertEqual(len(found), 1)
+        self.assertTrue(found[0].endswith("ola@outlook.com"))
+        started = time.monotonic()
+        list(sweep.EMAIL_RE.finditer("a" * 500_000))
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_email_regex_still_finds_normal_addresses(self):
+        found = [m.group(0) for m in sweep.EMAIL_RE.finditer(
+            "mail ola.nordmann+x@sub.example.co.uk, or (kari@example.no).")]
+        self.assertEqual(found, ["ola.nordmann+x@sub.example.co.uk", "kari@example.no"])
+
+    def test_terms_ignore_case_and_whitespace_layout(self):
+        self.assertTrue(sweep.term_in("Kari Østby", "written by kari \n  ØSTBY"))
+        self.assertTrue(sweep.term_in("123 Example Street", "123\tExample Street"))
+        self.assertFalse(sweep.term_in("Kari Østby", "Kari Ostby"))
+
+    def test_terms_match_decomposed_unicode(self):
+        decomposed = unicodedata.normalize("NFD", "Kåre Nordmann")
+        self.assertNotEqual(decomposed, "Kåre Nordmann")
+        self.assertTrue(sweep.term_in("Kåre Nordmann", decomposed))
+        self.assertTrue(sweep.term_in(decomposed, "Kåre Nordmann"))
+
+    def test_phone_terms_match_any_separator_and_a_glued_country_code(self):
+        term = "+47 912 34 567"
+        for text in ("+4791234567", "tel: +47 (912) 34-567.", "+47.912.34.567\n"):
+            self.assertTrue(sweep.term_in(term, text), text)
+        self.assertTrue(sweep.term_in("5551234567", "+1 (555) 123-4567"))
+        for local in ("91234567", "912 34 567"):
+            for text in ("+4791234567", "4791234567", "004791234567", "tel:+47-91234567"):
+                self.assertTrue(sweep.term_in(local, text), (local, text))
+        self.assertFalse(sweep.term_in(term, "91234567"))
+
+    def test_hit_straddling_a_hard_cut_is_found_in_chunks(self):
+        old_max = sweep.MAX_FILE_BYTES
+        sweep.MAX_FILE_BYTES = 2000
+        try:
+            for hit in ("kari.late@corp.no", "4111 1111 1111 1111", "15108695088"):
+                for shift in range(-len(hit) - 2, 3):
+                    text = "a" * (2000 + shift) + " " + hit + " " + "b" * 3000
+                    found = set()
+                    for offset, piece in sweep.text_chunks(text):
+                        sweep.fast_scan(piece, "f", lambda e, v, *a, **k: found.add(v), "NO", ["NO"], offset)
+                    self.assertTrue(any(hit in v or v in hit for v in found), (hit, shift))
+        finally:
+            sweep.MAX_FILE_BYTES = old_max
+
+    def test_every_term_matches_itself_verbatim(self):
+        for term in SELF_MATCH_TERMS:
+            for text in (term, f"x {term}.", f"({term})", f"a\n{term}\nb"):
+                self.assertTrue(sweep.term_in(term, text), (term, text))
+
+    def test_terms_match_unicode_separators_and_00_prefix(self):
+        self.assertTrue(sweep.term_in("01/02/1990", "born 01\u201102\u20131990"))
+        self.assertTrue(sweep.term_in("+47 912 34 567", "tel 0047\u00a0912\u202f34 567"))
+
+    @unittest.skipUnless(shutil.which("git") and shutil.which("gitleaks"),
+                         "git and gitleaks are required")
+    def test_every_term_matches_itself_in_gitleaks(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, work = root / "repo", root / "work"
+            repo.mkdir()
+            work.mkdir()
+            _init_repo(repo)
+            for i, term in enumerate(SELF_MATCH_TERMS):
+                (repo / f"f{i}.txt").write_text(f"before {term} after\n", encoding="utf-8")
+            _commit_all(repo, "terms")
+            personal = work / "personal.toml"
+            personal.write_text(sweep.gitleaks_config_text(SELF_MATCH_TERMS, []), encoding="utf-8")
+
+            with patch.object(sweep, "WORK", work):
+                findings = sweep.gitleaks_scan(repo, personal, "fixture")
+
+            found = {(f["File"], f["RuleID"]) for f in findings}
+            for i, term in enumerate(SELF_MATCH_TERMS):
+                self.assertIn((f"f{i}.txt", f"watchlist-{i}"), found, term)
+
+    def test_gitleaks_rules_use_the_flexible_pattern_without_the_default_allowlist(self):
+        config = sweep.gitleaks_config_text(["Kari Østby", "+47 912 34 567"], ["NO"])
+        self.assertNotIn("useDefault", config)
+        self.assertNotIn("[extend]", config)
+        self.assertIn(json.dumps(sweep.term_regex("Kari Østby"), ensure_ascii=False), config)
+        self.assertIn("useDefault = true", sweep.SECRETS_CONFIG_TEXT)
+
+    def test_grouped_card_numbers_are_found(self):
+        hits = []
+        sweep.fast_scan("card 4111 1111 1111 1111 and 4111-1111-1111-1111 and 4111 1111 1111 1112",
+                        "f", lambda e, v, *_a, **_k: hits.append((e, v)), "NO", [])
+        self.assertEqual([v for e, v in hits if e == "CREDIT_CARD"],
+                         ["4111 1111 1111 1111", "4111-1111-1111-1111"])
+
+    def test_card_numbers_next_to_other_digits_are_found(self):
+        for card in ("4111111111111111", "4111 1111 1111 1111", "378282246310005", "3782 822463 10005"):
+            for text in (f"{card} 12/27 123", f"2025-12-01 {card}", f"1 {card}", f"5100 {card}",
+                         f"{card}-123"):
+                hits = []
+                sweep.fast_scan(text, "f", lambda e, v, *_a, **_k: hits.append((e, v)), "NO", [])
+                self.assertIn(("CREDIT_CARD", card), hits, text)
+        hits = []
+        sweep.fast_scan("4111111111111111 " + "9" * 30 + " 41111111111111112", "f",
+                        lambda e, v, *_a, **_k: hits.append((e, v)), "NO", [])
+        self.assertEqual([v for e, v in hits if e == "CREDIT_CARD"], ["4111111111111111"])
+
+
+class FileReadingTests(unittest.TestCase):
+    def test_sniff_encoding(self):
+        self.assertEqual(sweep.sniff_encoding(b"plain text"), "utf-8")
+        self.assertEqual(sweep.sniff_encoding("hei".encode("utf-16")), "utf-16")
+        self.assertEqual(sweep.sniff_encoding("Kari Østby lives here".encode("utf-16-le")),
+                         "utf-16-le")
+        self.assertEqual(sweep.sniff_encoding("Kari Østby lives here".encode("utf-16-be")),
+                         "utf-16-be")
+        self.assertIsNone(sweep.sniff_encoding(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + bytes(range(40))))
+        self.assertEqual(sweep.sniff_encoding(b"version https://git-lfs.github.com/spec/v1\n"),
+                         "lfs")
+
+    def test_utf16_files_are_scanned_and_the_watchlist_is_matched_in_them(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "export.txt").write_bytes(
+                "Kari Østby paid with 4111 1111 1111 1111\n".encode("utf-16"))
+            result = sweep.empty_result({"name": "fixture", "isPrivate": True})
+            with patch.object(sweep, "has_commits", return_value=False):
+                sweep.scan_tree(root, result, None, ["Kari Østby"], None, use_gitleaks=False)
+            found = {(p["entity"], p["value"]) for p in result["pii"]}
+            self.assertIn(("WATCHLIST", "Kari Østby"), found)
+            self.assertIn(("CREDIT_CARD", "4111 1111 1111 1111"), found)
+            self.assertEqual(result["stats"]["skipped_binary"], 0)
+
+    def test_big_text_files_are_scanned_in_chunks_with_correct_line_numbers(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            body = "row,1\n" * 120_000 + "late,kari.late@corp.no\n"
+            self.assertGreater(len(body), sweep.MAX_FILE_BYTES)
+            (root / "big.csv").write_text(body, encoding="utf-8")
+            result = sweep.empty_result({"name": "fixture", "isPrivate": True})
+            with patch.object(sweep, "has_commits", return_value=False):
+                sweep.scan_tree(root, result, None, [], None, use_gitleaks=False)
+            emails = [(p["value"], p["line"]) for p in result["pii"]
+                      if p["entity"] == "EMAIL_ADDRESS"]
+            self.assertEqual(emails, [("kari.late@corp.no", 120_001)])
+            self.assertEqual(result["stats"]["skipped_big"], 0)
+
+    def test_hard_cut_inside_a_very_long_line_keeps_an_overlap(self):
+        text = "x" * (sweep.MAX_FILE_BYTES - 10) + "kari@example.net" + "y" * 100
+        pieces = [piece for _offset, piece in sweep.text_chunks(text)]
+        self.assertTrue(any("kari@example.net" in piece for piece in pieces))
+
+    def test_lfs_pointers_and_excluded_directories_are_counted(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "node_modules").mkdir()
+            (root / "node_modules" / "x.js").write_text("x", encoding="utf-8")
+            (root / "model.bin").write_text(
+                "version https://git-lfs.github.com/spec/v1\noid sha256:00\nsize 1\n",
+                encoding="utf-8")
+            result = sweep.empty_result({"name": "fixture", "isPrivate": True})
+            with patch.object(sweep, "has_commits", return_value=False):
+                sweep.scan_tree(root, result, None, [], None, use_gitleaks=False)
+            self.assertEqual(result["stats"]["skipped_lfs"], 1)
+            self.assertEqual(result["stats"]["skipped_dirs"], 1)
+            self.assertEqual(len(sweep.coverage_gaps(result)), 2)
+            self.assertIn("not fully read", sweep.oneline(result))
+
+
+@unittest.skipUnless(shutil.which("git"), "git is required")
+class HistoryTests(unittest.TestCase):
+    def test_commit_and_tag_messages_are_scanned(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_repo(repo)
+            (repo / "a.txt").write_text("x\n", encoding="utf-8")
+            _commit_all(repo, "fix for Kari  Østby, fnr 15108695088\n\nCo-authored-by: A <a@b.no>")
+            _git(repo, "tag", "-a", "v1", "-m", "released for +47 912 34 567")
+            _git(repo, "tag", "light")
+
+            hits = sweep.history_message_hits(
+                repo, ["Kari Østby", "+4791234567"], "NO", ["NO"])
+
+            pairs = {(h["entity"], h["where"].split()[0]) for h in hits}
+            self.assertIn(("watchlist", "commit"), pairs)
+            self.assertIn(("NATIONAL_ID", "commit"), pairs)
+            self.assertIn(("watchlist", "tag"), pairs)
+            self.assertFalse(any(h["entity"] == "EMAIL_ADDRESS" for h in hits))
+            self.assertFalse(any(h["where"] == "tag light" for h in hits))
+
+    def test_pull_request_ref_fetch_failure_is_reported_not_swallowed(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_repo(repo)
+            _git(repo, "remote", "add", "origin", str(repo / "missing.git"))
+
+            self.assertNotEqual(sweep.fetch_pull_refs(repo), "")
+
+    def test_only_the_secret_rules_respect_what_the_repo_allows(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            clone = work / "clone"
+            (clone / ".git").mkdir(parents=True)
+            seen = {}
+
+            def fake_run(command, **kwargs):
+                seen["command"], seen["cwd"] = command, kwargs.get("cwd")
+                Path(command[command.index("--report-path") + 1]).write_text("[]", encoding="utf-8")
+                return subprocess.CompletedProcess(command, 0, "", "")
+
+            with patch.object(sweep, "WORK", work), patch.object(
+                sweep, "_GITLEAKS_MODERN", True
+            ), patch.object(sweep, "_GITLEAKS_IGNORE_ALLOW", True), patch.object(
+                sweep, "run", side_effect=fake_run
+            ):
+                sweep.gitleaks_scan(clone, work / "personal.toml", "fixture")
+
+                command = seen["command"]
+                self.assertEqual(Path(command[-1]), clone / ".git")
+                self.assertIn("--ignore-gitleaks-allow", command)
+                self.assertEqual(seen["cwd"], work)
+
+                sweep.gitleaks_scan(clone, work / sweep.SECRETS_CONFIG_NAME, "fixture")
+
+                command = seen["command"]
+                self.assertEqual(Path(command[-1]), clone)
+                self.assertNotIn("--ignore-gitleaks-allow", command)
+                self.assertEqual(seen["cwd"], work)
+
+    @unittest.skipUnless(shutil.which("gitleaks"), "gitleaks is required")
+    def test_personal_rules_are_not_hidden_by_the_default_allowlist(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, work = root / "repo", root / "work"
+            repo.mkdir()
+            work.mkdir()
+            _init_repo(repo)
+            (repo / "logo.svg").write_text("<!-- Kari Østby -->\n", encoding="utf-8")
+            (repo / "go.sum").write_text("call +4791234567\n", encoding="utf-8")
+            (repo / "allowed.txt").write_text("Kari Østby # gitleaks:allow\n", encoding="utf-8")
+            (repo / "ignored.txt").write_text("Kari Østby\n", encoding="utf-8")
+            _commit_all(repo, "one")
+            head = _git(repo, "rev-parse", "HEAD", text=True).stdout.strip()
+            (repo / ".gitleaksignore").write_text(
+                f"{head}:ignored.txt:watchlist-0:1\n", encoding="utf-8")
+            _commit_all(repo, "two")
+            terms = ["Kari Østby", "+47 912 34 567"]
+            personal = work / "personal.toml"
+            personal.write_text(sweep.gitleaks_config_text(terms, []), encoding="utf-8")
+
+            with patch.object(sweep, "WORK", work):
+                findings = sweep.gitleaks_scan(repo, personal, "fixture")
+
+            files = {f["File"] for f in findings}
+            self.assertEqual(files, {"logo.svg", "go.sum", "allowed.txt", "ignored.txt"})
+
+    @unittest.skipUnless(shutil.which("gitleaks"), "gitleaks is required")
+    def test_secrets_marked_as_allowed_in_the_repo_stay_silent(self):
+        key = "AKIA" + "Z7Q2XK5M3WR6TB4N"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, work = root / "repo", root / "work"
+            repo.mkdir()
+            work.mkdir()
+            _init_repo(repo)
+            (repo / "leaked.txt").write_text(f"{key}\n", encoding="utf-8")
+            (repo / "fixture.txt").write_text(f"{key} # gitleaks:allow\n", encoding="utf-8")
+            _commit_all(repo, "one")
+            secrets = work / sweep.SECRETS_CONFIG_NAME
+            sweep.write_private_text(secrets, sweep.SECRETS_CONFIG_TEXT)
+
+            with patch.object(sweep, "WORK", work):
+                findings = sweep.gitleaks_scan(repo, secrets, "fixture")
+
+            self.assertEqual({f["File"] for f in findings}, {"leaked.txt"})
+
+
+class DeepCheckTests(unittest.TestCase):
+    def test_search_terms_are_sent_on_stdin_not_in_argv(self):
+        completed = subprocess.CompletedProcess([], 0, "TOTAL 0\n", "")
+        with patch.object(sweep.subprocess, "run", return_value=completed) as run_mock:
+            sweep._gh_search("/search/code", '"Kari Østby"', ".path")
+        self.assertNotIn("Kari", " ".join(run_mock.call_args.args[0]))
+        self.assertEqual(run_mock.call_args.kwargs["input"], '"Kari Østby"')
+
+    def test_issue_and_comment_text_is_scanned(self):
+        repo = {"nameWithOwner": "owner/fixture"}
+
+        def fake_run(cmd, **_kwargs):
+            endpoint = cmd[3]
+            if "/issues?" in endpoint:
+                line = json.dumps({"id": 3, "text": "ring Kari Østby"})
+            elif "/pulls/comments" in endpoint:
+                line = json.dumps({"id": 9, "text": "fine"})
+            else:
+                raise RuntimeError("gh: Not Found (HTTP 410)")
+            return subprocess.CompletedProcess(cmd, 0, line + "\n", "")
+
+        with patch.object(sweep, "run", side_effect=fake_run):
+            hits = sweep.scan_issues(repo, ["Kari Østby"], "NO", [])
+
+        self.assertEqual([(h["entity"], h["where"]) for h in hits], [("watchlist", "issue #3")])
+
+    def test_failed_gist_clone_is_reported_and_other_gists_still_scan(self):
+        listing = "\n".join(json.dumps({"id": i, "public": True, "desc": None, "pull": None})
+                            for i in ("g1", "g2"))
+
+        def fake_run(cmd, **_kwargs):
+            if cmd[:3] == ["gh", "api", "--paginate"]:
+                return subprocess.CompletedProcess(cmd, 0, listing, "")
+            if cmd[2] == "/gists/g1":
+                raise RuntimeError("boom")
+            return subprocess.CompletedProcess(cmd, 0, "Kari Østby\n", "")
+
+        errors = []
+        with patch.object(sweep, "run", side_effect=fake_run), patch.object(
+            sweep, "_clone_gist", return_value=None
+        ):
+            findings = sweep.scan_gists(["Kari Østby"], "NO", [], None, None, errors)
+
+        self.assertEqual([f["id"] for f in findings], ["g2"])
+        self.assertEqual(len(errors), 3)
+        self.assertTrue(any("g1" in e and "boom" in e for e in errors))
+        self.assertTrue(any("g2" in e and "current revision" in e for e in errors))
+
+    def test_wiki_that_does_not_exist_yet_is_not_an_error(self):
+        repo = {"name": "fixture", "nameWithOwner": "owner/fixture", "hasWikiEnabled": True}
+        missing = subprocess.CompletedProcess([], 128, "", "remote: Repository not found.")
+        with tempfile.TemporaryDirectory() as td, patch.object(
+            sweep, "WORK", Path(td)
+        ), patch.object(sweep.subprocess, "run", return_value=missing):
+            self.assertIsNone(sweep.scan_wiki(repo, None, [], None, "NO", [], False))
+
+
+class ReportTests(unittest.TestCase):
+    META = {"when": "now", "user": "u", "terms": 1, "presidio": False}
+
+    def test_coverage_section_lists_gaps_for_clean_repos_and_notes(self):
+        result = sweep.empty_result({"name": "R", "isPrivate": True})
+        result["stats"]["submodules"] = 2
+        meta = {**self.META, "notes": ["3 forks were skipped"]}
+
+        report = render_md([result], meta)
+
+        self.assertIn("## Coverage", report)
+        self.assertIn("3 forks were skipped", report)
+        self.assertIn("2 submodule(s) not scanned", report)
+        self.assertIn("UTF-16", report)
+
+    def test_messages_and_issues_are_masked_in_json_and_markdown(self):
+        result = sweep.empty_result({"name": "R", "isPrivate": True})
+        result["messages"] = [{"entity": "NATIONAL_ID", "value": "15108695088",
+                               "where": "commit abc1234"}]
+        result["issues"] = [{"entity": "CREDIT_CARD", "value": "4111111111111111",
+                             "where": "issue #1"}]
+        result["watchlist_history"] = [{"term": "t", "Line": "card=4111111111111111"}]
+
+        report = render_md([result], self.META)
+        dumped = json.dumps(sweep.redact_results([result], raw=False))
+
+        for text in (report, dumped):
+            self.assertNotIn("15108695088", text)
+            self.assertNotIn("4111111111111111", text)
+        self.assertIn("commit abc1234", report)
+        self.assertEqual(sweep.finding_count(result), 3)
 
 
 if __name__ == "__main__":

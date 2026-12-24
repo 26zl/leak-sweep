@@ -96,6 +96,29 @@ class GitcheckSecurityTests(unittest.TestCase):
         self.assertNotIn(gitcheck.FAIL, gitcheck.results)
         gitcheck.results.clear()
 
+    def test_removed_pull_rebase_preserve_is_a_failure(self):
+        values = {
+            "user.useConfigOnly": "yes", "init.defaultBranch": "main",
+            "pull.rebase": "preserve", "pull.ff": "", "push.default": "simple",
+            "fetch.prune": "1", "core.autocrlf": "off", "protocol.file.allow": "user",
+            "core.hooksPath": "",
+        }
+        gitcheck.results.clear()
+        with patch.object(gitcheck, "gitconf", side_effect=lambda key, *_: values[key]), \
+                patch.object(gitcheck, "gitconf_all", return_value=[]), \
+                patch.object(gitcheck, "run", return_value=(0, "", "")), \
+                patch.object(gitcheck.sys, "platform", "darwin"), \
+                redirect_stdout(io.StringIO()) as out:
+            gitcheck.check_git_behavior()
+
+        self.assertIn(gitcheck.FAIL, gitcheck.results)
+        self.assertIn("pull.rebase merges", out.getvalue())
+        gitcheck.results.clear()
+
+    def test_githubs_own_addresses_are_not_reported_as_personal(self):
+        log = "1+a@users.noreply.github.com\nnoreply@github.com\n\nkari@corp.example\nkari@corp.example\n"
+        self.assertEqual(gitcheck.personal_emails(log), ["kari@corp.example"])
+
     @unittest.skipUnless(shutil.which("git"), "git is required")
     def test_git_output_is_utf8_and_legacy_bytes_do_not_crash(self):
         with tempfile.TemporaryDirectory() as td:
